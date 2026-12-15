@@ -1,4 +1,4 @@
-import {AndroidApp, LauncherConfig, WidgetConfig} from '../types/launcher';
+import {AndroidApp, AppWidgetCatalogItem, LauncherConfig, WidgetConfig} from '../types/launcher';
 
 export const DEFAULT_APPS: AndroidApp[] = [
   {
@@ -309,31 +309,66 @@ export const DEFAULT_APPS: AndroidApp[] = [
   },
 ];
 
+export const INSTALLED_APP_WIDGETS: AppWidgetCatalogItem[] = [
+  {
+    id: 'weather_forecast',
+    appId: 'weather',
+    widgetName: 'Weather Forecast',
+    sizeLabel: '4×2',
+    description: 'Live conditions & high/low temperature from your Weather app.',
+  },
+  {
+    id: 'calendar_agenda',
+    appId: 'calendar',
+    widgetName: 'Upcoming Schedule',
+    sizeLabel: '4×2',
+    description: 'Your next calendar events from Google Calendar.',
+  },
+  {
+    id: 'spotify_player',
+    appId: 'spotify',
+    widgetName: 'Spotify Player',
+    sizeLabel: '4×1',
+    description: 'Playback controls and track info from Spotify.',
+  },
+  {
+    id: 'keep_note',
+    appId: 'notes',
+    widgetName: 'Keep Single Note',
+    sizeLabel: '4×2',
+    description: 'Pinned note card provided by Google Keep.',
+  },
+  {
+    id: 'tasks_list',
+    appId: 'tasks',
+    widgetName: 'My Tasks List',
+    sizeLabel: '4×2',
+    description: 'Checkable to-do items from Google Tasks.',
+  },
+  {
+    id: 'clock_world',
+    appId: 'clock',
+    widgetName: 'Digital Clock',
+    sizeLabel: '4×1',
+    description: 'Time & next alarm widget from your Clock app.',
+  },
+  {
+    id: 'fitness_rings',
+    appId: 'fitness',
+    widgetName: 'Daily Steps',
+    sizeLabel: '4×1',
+    description: 'Step counter & active minutes from Google Fit.',
+  },
+];
+
 export const DEFAULT_WIDGETS: WidgetConfig[] = [
-  {
-    id: 'clock_weather',
-    title: 'Clock & Weather',
-    description: 'Large time display, current date, and local conditions.',
-    enabled: true,
-  },
-  {
-    id: 'calendar',
-    title: 'Today Agenda',
-    description: 'Upcoming meetings and daily reminders.',
-    enabled: true,
-  },
-  {
-    id: 'media',
-    title: 'Media Controls',
-    description: 'Playback controls for active audio sessions.',
-    enabled: true,
-  },
-  {
-    id: 'notes',
-    title: 'Quick Scratchpad',
-    description: 'Editable single-card note on your widget pane.',
-    enabled: true,
-  },
+  {id: 'weather_forecast', enabled: true},
+  {id: 'calendar_agenda', enabled: true},
+  {id: 'spotify_player', enabled: true},
+  {id: 'keep_note', enabled: false},
+  {id: 'tasks_list', enabled: false},
+  {id: 'clock_world', enabled: false},
+  {id: 'fitness_rings', enabled: false},
 ];
 
 export const DEFAULT_LAUNCHER_CONFIG: LauncherConfig = {
@@ -342,16 +377,77 @@ export const DEFAULT_LAUNCHER_CONFIG: LauncherConfig = {
   layoutMode: 'grid_icons',
   staticAppIds: ['phone', 'messages', 'browser', 'camera', 'spotify', 'gmail'],
   hiddenAppIds: [],
+  appGroups: [
+    {
+      id: 'group_work',
+      name: 'Work',
+      appIds: ['calendar', 'drive', 'notion', 'tasks', 'slack'],
+    },
+    {
+      id: 'group_media',
+      name: 'Media',
+      appIds: ['photos', 'youtube', 'podcasts', 'books'],
+    },
+  ],
   excludeStaticFromScrollGrid: true,
   showAppLabels: true,
-  wallpaper: 'alpine_slate',
+  grayscaleMode: false,
+  wallpaper: 'pastel_sage',
+  lockScreenWallpaper: 'alpine_slate',
+  customLockScreenPhoto: '',
   widgets: DEFAULT_WIDGETS,
-  quickNote: 'Pick up groceries after 5 PM\nCheck flight confirmation',
+  settingsLockSalt: '',
+  settingsLockHash: '',
 };
 
 export const WALLPAPERS = {
+  pastel_sage: {
+    name: 'Soft Sage',
+    isLight: true,
+    swatch: '#CBD8CE',
+    argbHex: '0xFFCBD8CE',
+  },
+  pastel_sky: {
+    name: 'Mist Sky',
+    isLight: true,
+    swatch: '#C8D9EA',
+    argbHex: '0xFFC8D9EA',
+  },
+  pastel_lavender: {
+    name: 'Lavender',
+    isLight: true,
+    swatch: '#DDD5EA',
+    argbHex: '0xFFDDD5EA',
+  },
+  pastel_peach: {
+    name: 'Warm Peach',
+    isLight: true,
+    swatch: '#F0D7C8',
+    argbHex: '0xFFF0D7C8',
+  },
+  pastel_rose: {
+    name: 'Blush Rose',
+    isLight: true,
+    swatch: '#ECD2DC',
+    argbHex: '0xFFECD2DC',
+  },
+  pastel_sand: {
+    name: 'Soft Sand',
+    isLight: true,
+    swatch: '#E8E0CB',
+    argbHex: '0xFFE8E0CB',
+  },
+  pastel_dusk: {
+    name: 'Muted Dusk',
+    isLight: false,
+    swatch: '#3E4859',
+    argbHex: '0xFF3E4859',
+  },
+} as const;
+
+export const LOCK_SCREEN_WALLPAPERS = {
   alpine_slate: {
-    name: 'Alpine Slate',
+    name: 'Alpine Ridge',
     image: '/src/assets/images/wallpaper_alpine_slate_1797283763638.jpg',
     isLight: false,
     swatch: '#1e293b',
@@ -362,10 +458,10 @@ export const WALLPAPERS = {
     isLight: true,
     swatch: '#cbd5c0',
   },
-  obsidian: {
-    name: 'Obsidian Matte',
+  match_home: {
+    name: 'Match Home Pastel',
     image: '',
-    isLight: false,
-    swatch: '#09090b',
+    isLight: true,
+    swatch: '',
   },
 } as const;

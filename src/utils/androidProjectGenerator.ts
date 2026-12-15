@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
-import {AndroidApp, LauncherConfig} from '../types/launcher';
+import {WALLPAPERS} from '../data/defaultApps';
+import {AndroidApp, LauncherConfig, WallpaperId} from '../types/launcher';
 
 export interface GeneratedProjectFile {
   path: string;
@@ -85,7 +86,27 @@ export function generateAndroidProjectFiles(
     .join(',\n            ');
 
   const layoutModeConst = config.layoutMode === 'text_only' ? 'text_only' : 'grid_icons';
-  const safeQuickNoteKotlin = escapeKotlinString(config.quickNote.slice(0, 2000));
+  const defaultLockSaltKotlin = escapeKotlinString(config.settingsLockSalt || '');
+  const defaultLockHashKotlin = escapeKotlinString(config.settingsLockHash || '');
+
+  const defaultGroupsPayload = config.appGroups.map((g) => ({
+    id: g.id.slice(0, 40),
+    name: g.name.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, 30) || 'Folder',
+    packages: g.appIds
+      .filter((id) => !hiddenSet.has(id))
+      .map((id) => appById.get(id)?.packageName)
+      .filter((p): p is string => Boolean(p)),
+  }));
+  const defaultGroupsJsonKotlin = escapeKotlinString(JSON.stringify(defaultGroupsPayload));
+
+  const validWallpaperId: WallpaperId =
+    config.wallpaper in WALLPAPERS ? config.wallpaper : 'pastel_sage';
+  const pastelWallpapersKotlin = (Object.keys(WALLPAPERS) as WallpaperId[])
+    .map((id) => {
+      const wp = WALLPAPERS[id];
+      return `PastelWallpaperOption(id = "${escapeKotlinString(id)}", label = "${escapeKotlinString(wp.name)}", argbHex = ${wp.argbHex}L, isLight = ${wp.isLight})`;
+    })
+    .join(',\n            ');
 
   const files: GeneratedProjectFile[] = [
     {
@@ -97,11 +118,12 @@ export function generateAndroidProjectFiles(
 A minimalist, offline-first single-screen Android launcher built with Kotlin and Jetpack Compose.
 
 ## Features Implemented
-- **Two-Screen Pager Only**: Opens directly to the Home Screen. Swiping from **left to right** reveals the dedicated Widget Screen.
+- **Two-Screen Pager Only**: Opens directly to the Home Screen. Swiping from **left to right** reveals the dedicated Widget Screen hosting widgets directly from your installed Android apps (\`AppWidgetHost\`, no built-in launcher widgets).
 - **Two Home Screen Modes**:
-  - **Icon Grid (6×4)**: 6 static apps pinned in the left column, with 3 scrollable columns (6 rows visible) on the right.
-  - **Names Only (No Icons)**: Minimalist text-only mode with remaining app names scrolling above and the 6 static app names pinned at the bottom.
-- **Hidden Apps**: All installed apps are visible by default. Adding an app to **Hidden Apps** hides it from both scrollable apps and static 6 slots.
+  - **Icon Grid (6×4)**: 6 static apps pinned in the left column, with 3 scrollable columns (6 rows visible) on the right and optional App Groups.
+  - **Names Only (No Icons)**: Minimalist text-only mode with remaining app names scrolling A–Z above and the 6 static app names pinned at the bottom.
+- **Hidden Apps + Password Lock**: All installed apps are visible by default. Adding an app to **Hidden Apps** hides it across scrollable apps, groups, and static 6 slots, and can be locked behind a salted SHA-256 password.
+- **Greyscale & Solid Pastel Home + Photos Lock Screen**: Solid pastel colors on Home, monochrome Greyscale toggle, and device Photos picker exclusively for the Lock Screen.
 - **Offline & Private by Design**: Requests zero internet, location, or contacts permissions and sets \`android:allowBackup="false"\`.
 
 ## Option A: Build an Installable APK Without Installing Android Studio
@@ -310,9 +332,12 @@ dependencies {
     {
       path: 'app/src/main/AndroidManifest.xml',
       language: 'xml',
-      description: 'Registers the app as a private offline Home Launcher with zero sensitive permissions',
+      description: 'Registers the app as a private offline Home Launcher with Lock-Screen-only wallpaper permission',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Normal permission used only when the user picks an image for the Lock Screen -->
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
 
     <!-- Required on Android 11+ to query installed launchable apps locally (no network permissions requested) -->
     <queries>
@@ -359,12 +384,11 @@ dependencies {
     {
       path: 'app/src/main/res/values/themes.xml',
       language: 'xml',
-      description: 'Wallpaper-translucent Android theme so your phone wallpaper shows behind the launcher',
+      description: 'Solid pastel Home theme (keeps images off the Home Screen)',
       content: `<resources>
     <style name="Theme.RailLauncher" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowShowWallpaper">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:windowShowWallpaper">false</item>
+        <item name="android:windowBackground">@android:color/black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
@@ -385,6 +409,19 @@ data class AppInfo(
     val label: String,
     val icon: ImageBitmap?
 )
+
+data class AppGroupRecord(
+    val id: String,
+    val name: String,
+    val packages: List<String>
+)
+
+data class PastelWallpaperOption(
+    val id: String,
+    val label: String,
+    val argbHex: Long,
+    val isLight: Boolean
+)
 `,
     },
     {
@@ -399,8 +436,15 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import ${pkg}.model.AppGroupRecord
+import ${pkg}.model.PastelWallpaperOption
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 private val Context.dataStore by preferencesDataStore(name = "rail_launcher_prefs")
 
@@ -408,9 +452,12 @@ data class LauncherPrefsState(
     val layoutMode: String,
     val staticPackages: List<String>,
     val hiddenPackages: Set<String>,
+    val appGroups: List<AppGroupRecord>,
     val showLabels: Boolean,
     val excludeStaticFromScrollGrid: Boolean,
-    val quickNote: String,
+    val grayscaleMode: Boolean,
+    val wallpaperId: String,
+    val hasHiddenPassword: Boolean,
     val widgetIds: List<Int>
 )
 
@@ -423,10 +470,27 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_LAYOUT_MODE = stringPreferencesKey("layout_mode")
         private val KEY_STATIC_ORDER = stringPreferencesKey("static_packages_ordered")
         private val KEY_HIDDEN_SET = stringSetPreferencesKey("hidden_packages")
+        private val KEY_GROUPS_JSON = stringPreferencesKey("app_groups_json")
         private val KEY_SHOW_LABELS = booleanPreferencesKey("show_labels")
         private val KEY_EXCLUDE_STATIC = booleanPreferencesKey("exclude_static_from_scroll")
-        private val KEY_QUICK_NOTE = stringPreferencesKey("quick_note")
+        private val KEY_GRAYSCALE_MODE = booleanPreferencesKey("grayscale_mode")
+        private val KEY_WALLPAPER_ID = stringPreferencesKey("wallpaper_id")
+        private val KEY_HIDDEN_LOCK_SALT = stringPreferencesKey("hidden_lock_salt")
+        private val KEY_HIDDEN_LOCK_HASH = stringPreferencesKey("hidden_lock_hash")
         private val KEY_WIDGET_IDS = stringPreferencesKey("app_widget_ids")
+
+        val PASTEL_WALLPAPERS = listOf(
+            ${pastelWallpapersKotlin}
+        )
+
+        const val DEFAULT_WALLPAPER_ID = "${escapeKotlinString(validWallpaperId)}"
+        const val DEFAULT_GRAYSCALE_MODE = ${config.grayscaleMode}
+        private const val DEFAULT_HIDDEN_LOCK_SALT = "${defaultLockSaltKotlin}"
+        private const val DEFAULT_HIDDEN_LOCK_HASH = "${defaultLockHashKotlin}"
+
+        fun findWallpaper(id: String): PastelWallpaperOption {
+            return PASTEL_WALLPAPERS.firstOrNull { it.id == id } ?: PASTEL_WALLPAPERS.first()
+        }
 
         val DEFAULT_STATIC_PACKAGES = listOf(
             ${staticListKotlin || '"com.google.android.dialer"'}
@@ -435,6 +499,45 @@ class LauncherPreferences(private val context: Context) {
         val DEFAULT_HIDDEN_PACKAGES = setOf<String>(
             ${hiddenSetKotlin}
         )
+
+        private const val DEFAULT_GROUPS_JSON = "${defaultGroupsJsonKotlin}"
+    }
+
+    private fun parseGroups(rawJson: String): List<AppGroupRecord> {
+        return runCatching {
+            val array = JSONArray(rawJson)
+            val result = mutableListOf<AppGroupRecord>()
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim().take(40)
+                val name = obj.optString("name").replace(Regex("[\\u0000-\\u001F<>]"), "").trim().take(30)
+                if (id.isBlank() || name.isBlank()) continue
+                val pkgArray = obj.optJSONArray("packages") ?: JSONArray()
+                val pkgs = mutableListOf<String>()
+                for (j in 0 until pkgArray.length()) {
+                    val pkgName = pkgArray.optString(j).trim()
+                    if (pkgName.isNotBlank() && !pkgs.contains(pkgName)) {
+                        pkgs.add(pkgName)
+                    }
+                }
+                result.add(AppGroupRecord(id = id, name = name, packages = pkgs))
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeGroups(groups: List<AppGroupRecord>): String {
+        val array = JSONArray()
+        groups.forEach { group ->
+            val obj = JSONObject()
+            obj.put("id", group.id.take(40))
+            obj.put("name", group.name.take(30))
+            val pkgArray = JSONArray()
+            group.packages.distinct().forEach { pkgArray.put(it) }
+            obj.put("packages", pkgArray)
+            array.put(obj)
+        }
+        return array.toString()
     }
 
     val preferencesFlow: Flow<LauncherPrefsState> = context.dataStore.data.map { prefs ->
@@ -451,16 +554,28 @@ class LauncherPreferences(private val context: Context) {
             .filter { !hiddenSet.contains(it) }
             .take(6)
 
+        val groupsRaw = prefs[KEY_GROUPS_JSON] ?: DEFAULT_GROUPS_JSON
+        val groups = parseGroups(groupsRaw)
+
         val widgetRaw = prefs[KEY_WIDGET_IDS].orEmpty()
         val widgetIds = widgetRaw.split(",").mapNotNull { it.toIntOrNull() }
+
+        val rawWallpaperId = prefs[KEY_WALLPAPER_ID] ?: DEFAULT_WALLPAPER_ID
+        val resolvedWallpaperId = findWallpaper(rawWallpaperId).id
+
+        val lockSalt = prefs[KEY_HIDDEN_LOCK_SALT] ?: DEFAULT_HIDDEN_LOCK_SALT
+        val lockHash = prefs[KEY_HIDDEN_LOCK_HASH] ?: DEFAULT_HIDDEN_LOCK_HASH
 
         LauncherPrefsState(
             layoutMode = layoutMode,
             staticPackages = staticList,
             hiddenPackages = hiddenSet,
+            appGroups = groups,
             showLabels = prefs[KEY_SHOW_LABELS] ?: ${config.showAppLabels},
             excludeStaticFromScrollGrid = prefs[KEY_EXCLUDE_STATIC] ?: ${config.excludeStaticFromScrollGrid},
-            quickNote = prefs[KEY_QUICK_NOTE] ?: "${safeQuickNoteKotlin}",
+            grayscaleMode = prefs[KEY_GRAYSCALE_MODE] ?: DEFAULT_GRAYSCALE_MODE,
+            wallpaperId = resolvedWallpaperId,
+            hasHiddenPassword = lockSalt.isNotBlank() && lockHash.isNotBlank(),
             widgetIds = widgetIds
         )
     }
@@ -477,6 +592,49 @@ class LauncherPreferences(private val context: Context) {
             val hidden = prefs[KEY_HIDDEN_SET] ?: DEFAULT_HIDDEN_PACKAGES
             val filtered = packages.filter { it.isNotBlank() && !hidden.contains(it) }.take(6)
             prefs[KEY_STATIC_ORDER] = filtered.joinToString("|")
+        }
+    }
+
+    suspend fun createGroup(rawName: String) {
+        val cleanName = rawName.replace(Regex("[\\u0000-\\u001F<>]"), "").trim().take(30)
+        if (cleanName.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val current = parseGroups(prefs[KEY_GROUPS_JSON] ?: DEFAULT_GROUPS_JSON).toMutableList()
+            val id = "group_\${System.currentTimeMillis()}"
+            current.add(AppGroupRecord(id = id, name = cleanName, packages = emptyList()))
+            prefs[KEY_GROUPS_JSON] = serializeGroups(current)
+        }
+    }
+
+    suspend fun deleteGroup(groupId: String) {
+        context.dataStore.edit { prefs ->
+            val current = parseGroups(prefs[KEY_GROUPS_JSON] ?: DEFAULT_GROUPS_JSON)
+                .filter { it.id != groupId }
+            prefs[KEY_GROUPS_JSON] = serializeGroups(current)
+        }
+    }
+
+    suspend fun togglePackageInGroup(groupId: String, packageName: String) {
+        if (packageName.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val current = parseGroups(prefs[KEY_GROUPS_JSON] ?: DEFAULT_GROUPS_JSON)
+            val target = current.firstOrNull { it.id == groupId } ?: return@edit
+            val alreadyInTarget = target.packages.contains(packageName)
+            val updated = current.map { group ->
+                when {
+                    group.id == groupId -> {
+                        val nextPkgs = if (alreadyInTarget) {
+                            group.packages.filter { it != packageName }
+                        } else {
+                            group.packages + packageName
+                        }
+                        group.copy(packages = nextPkgs)
+                    }
+                    !alreadyInTarget -> group.copy(packages = group.packages.filter { it != packageName })
+                    else -> group
+                }
+            }
+            prefs[KEY_GROUPS_JSON] = serializeGroups(updated)
         }
     }
 
@@ -518,10 +676,58 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
-    suspend fun saveQuickNote(note: String) {
+    suspend fun setGrayscaleMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
-            prefs[KEY_QUICK_NOTE] = note.take(2000)
+            prefs[KEY_GRAYSCALE_MODE] = enabled
         }
+    }
+
+    suspend fun setWallpaperId(id: String) {
+        val safeId = findWallpaper(id).id
+        context.dataStore.edit { prefs ->
+            prefs[KEY_WALLPAPER_ID] = safeId
+        }
+    }
+
+    private fun sha256WithSalt(password: String, saltHex: String): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val payload = (saltHex + ":" + password).toByteArray(Charsets.UTF_8)
+        return digest.digest(payload)
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun setHiddenLockPassword(password: String) {
+        if (password.trim().length < 4) return
+        val saltBytes = ByteArray(16)
+        SecureRandom().nextBytes(saltBytes)
+        val saltHex = bytesToHex(saltBytes)
+        val hashHex = bytesToHex(sha256WithSalt(password, saltHex))
+        context.dataStore.edit { prefs ->
+            prefs[KEY_HIDDEN_LOCK_SALT] = saltHex
+            prefs[KEY_HIDDEN_LOCK_HASH] = hashHex
+        }
+    }
+
+    suspend fun clearHiddenLockPassword() {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_HIDDEN_LOCK_SALT] = ""
+            prefs[KEY_HIDDEN_LOCK_HASH] = ""
+        }
+    }
+
+    suspend fun verifyHiddenLockPassword(password: String): Boolean {
+        val prefs = context.dataStore.data.first()
+        val saltHex = prefs[KEY_HIDDEN_LOCK_SALT] ?: DEFAULT_HIDDEN_LOCK_SALT
+        val storedHash = prefs[KEY_HIDDEN_LOCK_HASH] ?: DEFAULT_HIDDEN_LOCK_HASH
+        if (saltHex.isBlank() || storedHash.isBlank()) return true
+        val candidateHash = bytesToHex(sha256WithSalt(password, saltHex))
+        return MessageDigest.isEqual(
+            candidateHash.toByteArray(Charsets.UTF_8),
+            storedHash.toByteArray(Charsets.UTF_8)
+        )
     }
 
     suspend fun addAppWidgetId(appWidgetId: Int) {
@@ -638,7 +844,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import ${pkg}.data.AppRepository
 import ${pkg}.data.LauncherPreferences
+import ${pkg}.model.AppGroupRecord
 import ${pkg}.model.AppInfo
+import ${pkg}.model.PastelWallpaperOption
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -646,16 +854,27 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class AppGroupUi(
+    val id: String,
+    val name: String,
+    val apps: List<AppInfo>
+)
+
 data class LauncherUiState(
     val layoutMode: String = LauncherPreferences.MODE_GRID_ICONS,
     val allApps: List<AppInfo> = emptyList(),
     val nonHiddenApps: List<AppInfo> = emptyList(),
     val staticSlots: List<AppInfo?> = List(6) { null },
     val scrollableApps: List<AppInfo> = emptyList(),
+    val appGroups: List<AppGroupRecord> = emptyList(),
+    val visibleGroups: List<AppGroupUi> = emptyList(),
+    val ungroupedGridApps: List<AppInfo> = emptyList(),
     val hiddenPackages: Set<String> = emptySet(),
     val showLabels: Boolean = true,
     val excludeStaticFromScrollGrid: Boolean = true,
-    val quickNote: String = "",
+    val grayscaleMode: Boolean = LauncherPreferences.DEFAULT_GRAYSCALE_MODE,
+    val wallpaperOption: PastelWallpaperOption = LauncherPreferences.findWallpaper(LauncherPreferences.DEFAULT_WALLPAPER_ID),
+    val hasHiddenPassword: Boolean = false,
     val widgetIds: List<Int> = emptyList(),
     val isLoading: Boolean = true
 )
@@ -673,7 +892,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         val visibleApps = allApps.filter { !prefs.hiddenPackages.contains(it.packageName) }
         val visibleAppMap = visibleApps.associateBy { it.packageName }
 
-        // Hidden apps never appear in Static 6 or Scrollable apps
+        // Hidden apps never appear in Static 6, Scrollable apps, or Icon Mode groups
         val orderedStaticPackages = prefs.staticPackages
             .filter { visibleAppMap.containsKey(it) }
             .take(6)
@@ -689,16 +908,35 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             }
             .sortedBy { it.label.lowercase() }
 
+        val resolvedGroups = prefs.appGroups.mapNotNull { group ->
+            val memberApps = group.packages
+                .filter { pkgName ->
+                    visibleAppMap.containsKey(pkgName) &&
+                        (!prefs.excludeStaticFromScrollGrid || !staticSet.contains(pkgName))
+                }
+                .mapNotNull { visibleAppMap[it] }
+                .sortedBy { it.label.lowercase() }
+            if (memberApps.isEmpty()) null
+            else AppGroupUi(id = group.id, name = group.name, apps = memberApps)
+        }
+        val groupedPackages = resolvedGroups.flatMap { g -> g.apps.map { it.packageName } }.toSet()
+        val ungroupedGrid = scrollList.filter { !groupedPackages.contains(it.packageName) }
+
         LauncherUiState(
             layoutMode = prefs.layoutMode,
             allApps = allApps,
             nonHiddenApps = visibleApps,
             staticSlots = slots,
             scrollableApps = scrollList,
+            appGroups = prefs.appGroups,
+            visibleGroups = resolvedGroups,
+            ungroupedGridApps = ungroupedGrid,
             hiddenPackages = prefs.hiddenPackages,
             showLabels = prefs.showLabels,
             excludeStaticFromScrollGrid = prefs.excludeStaticFromScrollGrid,
-            quickNote = prefs.quickNote,
+            grayscaleMode = prefs.grayscaleMode,
+            wallpaperOption = LauncherPreferences.findWallpaper(prefs.wallpaperId),
+            hasHiddenPassword = prefs.hasHiddenPassword,
             widgetIds = prefs.widgetIds,
             isLoading = false
         )
@@ -759,6 +997,24 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun createGroup(name: String) {
+        viewModelScope.launch {
+            preferences.createGroup(name)
+        }
+    }
+
+    fun deleteGroup(groupId: String) {
+        viewModelScope.launch {
+            preferences.deleteGroup(groupId)
+        }
+    }
+
+    fun toggleAppInGroup(groupId: String, packageName: String) {
+        viewModelScope.launch {
+            preferences.togglePackageInGroup(groupId, packageName)
+        }
+    }
+
     fun toggleHiddenApp(packageName: String) {
         viewModelScope.launch {
             preferences.toggleHiddenPackage(packageName)
@@ -777,9 +1033,33 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun saveQuickNote(note: String) {
+    fun setGrayscaleMode(enabled: Boolean) {
         viewModelScope.launch {
-            preferences.saveQuickNote(note)
+            preferences.setGrayscaleMode(enabled)
+        }
+    }
+
+    fun setWallpaperId(id: String) {
+        viewModelScope.launch {
+            preferences.setWallpaperId(id)
+        }
+    }
+
+    fun setHiddenPassword(password: String) {
+        viewModelScope.launch {
+            preferences.setHiddenLockPassword(password)
+        }
+    }
+
+    fun clearHiddenPassword() {
+        viewModelScope.launch {
+            preferences.clearHiddenLockPassword()
+        }
+    }
+
+    fun verifyHiddenPassword(password: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            onResult(preferences.verifyHiddenLockPassword(password))
         }
     }
 
@@ -804,7 +1084,10 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
       content: `package ${pkg}.ui
 
 import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetProviderInfo
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -816,13 +1099,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import kotlinx.coroutines.launch
 
 @Composable
 fun LauncherRoot(
     viewModel: LauncherViewModel,
     appWidgetHost: AppWidgetHost,
-    onRequestPickWidget: () -> Unit
+    onRequestAddAppWidget: (AppWidgetProviderInfo) -> Unit,
+    onRequestDeleteAppWidget: (Int) -> Unit,
+    onRequestPickLockScreenImage: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
     var showSettings by remember { mutableStateOf(false) }
@@ -832,6 +1124,12 @@ fun LauncherRoot(
     val pagerState = rememberPagerState(initialPage = 1, pageCount = { 2 })
     val scope = rememberCoroutineScope()
 
+    val grayscalePaint = remember {
+        Paint().apply {
+            colorFilter = ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0f) })
+        }
+    }
+
     BackHandler(enabled = showSettings || pagerState.currentPage == 0) {
         when {
             showSettings -> showSettings = false
@@ -839,38 +1137,68 @@ fun LauncherRoot(
         }
     }
 
-    if (showSettings) {
-        SettingsScreen(
-            uiState = uiState,
-            onBack = { showSettings = false },
-            onSelectLayoutMode = viewModel::setLayoutMode,
-            onSelectStaticSlot = viewModel::setStaticSlot,
-            onMoveStaticSlot = viewModel::moveStaticSlot,
-            onToggleHidden = viewModel::toggleHiddenApp,
-            onSetShowLabels = viewModel::setShowLabels,
-            onSetExcludeStatic = viewModel::setExcludeStaticFromScrollGrid
-        )
-    } else {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize()
-        ) { page ->
-            when (page) {
-                0 -> WidgetScreen(
-                    uiState = uiState,
-                    appWidgetHost = appWidgetHost,
-                    onRequestPickWidget = onRequestPickWidget,
-                    onRemoveWidget = viewModel::removeWidgetId,
-                    onSaveQuickNote = viewModel::saveQuickNote,
-                    onBackToHome = {
-                        scope.launch { pagerState.animateScrollToPage(1) }
+    val rootModifier = Modifier
+        .fillMaxSize()
+        .background(Color(uiState.wallpaperOption.argbHex))
+        .let { base ->
+            if (uiState.grayscaleMode) {
+                base.drawWithContent {
+                    drawIntoCanvas { canvas ->
+                        canvas.saveLayer(Rect(0f, 0f, size.width, size.height), grayscalePaint)
+                        drawContent()
+                        canvas.restore()
                     }
-                )
-                1 -> HomeScreen(
-                    uiState = uiState,
-                    onLaunchApp = viewModel::launchApp,
-                    onOpenSettings = { showSettings = true }
-                )
+                }
+            } else {
+                base
+            }
+        }
+
+    Box(modifier = rootModifier) {
+        if (showSettings) {
+            SettingsScreen(
+                uiState = uiState,
+                onBack = { showSettings = false },
+                onSelectLayoutMode = viewModel::setLayoutMode,
+                onSelectStaticSlot = viewModel::setStaticSlot,
+                onMoveStaticSlot = viewModel::moveStaticSlot,
+                onCreateGroup = viewModel::createGroup,
+                onDeleteGroup = viewModel::deleteGroup,
+                onToggleAppInGroup = viewModel::toggleAppInGroup,
+                onToggleHidden = viewModel::toggleHiddenApp,
+                onSetHiddenPassword = viewModel::setHiddenPassword,
+                onClearHiddenPassword = viewModel::clearHiddenPassword,
+                onVerifyHiddenPassword = viewModel::verifyHiddenPassword,
+                onSetShowLabels = viewModel::setShowLabels,
+                onSetExcludeStatic = viewModel::setExcludeStaticFromScrollGrid,
+                onSetGrayscaleMode = viewModel::setGrayscaleMode,
+                onSelectWallpaper = viewModel::setWallpaperId,
+                onPickLockScreenImage = onRequestPickLockScreenImage
+            )
+        } else {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                when (page) {
+                    0 -> WidgetScreen(
+                        uiState = uiState,
+                        appWidgetHost = appWidgetHost,
+                        onRequestAddAppWidget = onRequestAddAppWidget,
+                        onRemoveWidget = { widgetId ->
+                            onRequestDeleteAppWidget(widgetId)
+                            viewModel.removeWidgetId(widgetId)
+                        },
+                        onBackToHome = {
+                            scope.launch { pagerState.animateScrollToPage(1) }
+                        }
+                    )
+                    1 -> HomeScreen(
+                        uiState = uiState,
+                        onLaunchApp = viewModel::launchApp,
+                        onOpenSettings = { showSettings = true }
+                    )
+                }
             }
         }
     }
@@ -886,6 +1214,7 @@ fun LauncherRoot(
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -898,6 +1227,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -910,13 +1240,19 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -927,11 +1263,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import ${pkg}.data.LauncherPreferences
 import ${pkg}.model.AppInfo
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private sealed interface GridCellItem {
+    data class GroupItem(val group: AppGroupUi) : GridCellItem
+    data class AppItem(val app: AppInfo) : GridCellItem
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -941,11 +1283,12 @@ fun HomeScreen(
     onOpenSettings: () -> Unit
 ) {
     val dateLabel = SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date())
+    val isLight = uiState.wallpaperOption.isLight
+    val contentColor = if (isLight) Color(0xFF0F172A) else Color.White
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.28f))
             .statusBarsPadding()
             .navigationBarsPadding()
             .combinedClickable(
@@ -963,7 +1306,7 @@ fun HomeScreen(
         ) {
             Text(
                 text = dateLabel,
-                color = Color.White.copy(alpha = 0.92f),
+                color = contentColor.copy(alpha = 0.92f),
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium
             )
@@ -974,7 +1317,7 @@ fun HomeScreen(
                 Icon(
                     imageVector = Icons.Outlined.Settings,
                     contentDescription = "Launcher Settings",
-                    tint = Color.White.copy(alpha = 0.85f),
+                    tint = contentColor.copy(alpha = 0.85f),
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -985,6 +1328,7 @@ fun HomeScreen(
         if (uiState.layoutMode == LauncherPreferences.MODE_TEXT_ONLY) {
             TextOnlyHomeLayout(
                 uiState = uiState,
+                isLight = isLight,
                 onLaunchApp = onLaunchApp,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -993,6 +1337,7 @@ fun HomeScreen(
         } else {
             IconGridHomeLayout(
                 uiState = uiState,
+                isLight = isLight,
                 onLaunchApp = onLaunchApp,
                 onOpenSettings = onOpenSettings,
                 modifier = Modifier
@@ -1006,10 +1351,19 @@ fun HomeScreen(
 @Composable
 private fun IconGridHomeLayout(
     uiState: LauncherUiState,
+    isLight: Boolean,
     onLaunchApp: (String) -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var openGroupId by remember { mutableStateOf<String?>(null) }
+    val gridItems = remember(uiState.visibleGroups, uiState.ungroupedGridApps) {
+        uiState.visibleGroups.map { GridCellItem.GroupItem(it) } +
+            uiState.ungroupedGridApps.map { GridCellItem.AppItem(it) }
+    }
+    val textColor = if (isLight) Color(0xFF0F172A) else Color.White
+    val dividerColor = if (isLight) Color(0xFF0F172A).copy(alpha = 0.14f) else Color.White.copy(alpha = 0.16f)
+
     BoxWithConstraints(modifier = modifier) {
         val rowHeight: Dp = maxHeight / 6f
 
@@ -1031,6 +1385,7 @@ private fun IconGridHomeLayout(
                             LauncherAppTile(
                                 app = app,
                                 showLabel = uiState.showLabels,
+                                textColor = textColor,
                                 onClick = { onLaunchApp(app.packageName) },
                                 onLongClick = onOpenSettings
                             )
@@ -1044,7 +1399,7 @@ private fun IconGridHomeLayout(
                     .padding(vertical = 12.dp)
                     .width(1.dp)
                     .fillMaxHeight()
-                    .background(Color.White.copy(alpha = 0.16f))
+                    .background(dividerColor)
             )
 
             LazyVerticalGrid(
@@ -1054,21 +1409,107 @@ private fun IconGridHomeLayout(
                     .fillMaxHeight()
             ) {
                 items(
-                    items = uiState.scrollableApps,
-                    key = { it.packageName }
-                ) { app ->
+                    items = gridItems,
+                    key = { item ->
+                        when (item) {
+                            is GridCellItem.GroupItem -> "group_\${item.group.id}"
+                            is GridCellItem.AppItem -> "app_\${item.app.packageName}"
+                        }
+                    }
+                ) { item ->
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(rowHeight),
                         contentAlignment = Alignment.Center
                     ) {
-                        LauncherAppTile(
-                            app = app,
-                            showLabel = uiState.showLabels,
-                            onClick = { onLaunchApp(app.packageName) },
-                            onLongClick = onOpenSettings
-                        )
+                        when (item) {
+                            is GridCellItem.GroupItem -> LauncherGroupTile(
+                                group = item.group,
+                                showLabel = uiState.showLabels,
+                                isLight = isLight,
+                                textColor = textColor,
+                                onClick = { openGroupId = item.group.id },
+                                onLongClick = onOpenSettings
+                            )
+                            is GridCellItem.AppItem -> LauncherAppTile(
+                                app = item.app,
+                                showLabel = uiState.showLabels,
+                                textColor = textColor,
+                                onClick = { onLaunchApp(item.app.packageName) },
+                                onLongClick = onOpenSettings
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val openGroup = uiState.visibleGroups.firstOrNull { it.id == openGroupId }
+    if (openGroup != null) {
+        Dialog(onDismissRequest = { openGroupId = null }) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = Color(0xFF141824).copy(alpha = 0.95f),
+                tonalElevation = 6.dp
+            ) {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = openGroup.name,
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "\${openGroup.apps.size} apps",
+                                color = Color.White.copy(alpha = 0.65f),
+                                fontSize = 12.sp
+                            )
+                        }
+                        IconButton(onClick = { openGroupId = null }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Close Folder",
+                                tint = Color.White
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(openGroup.apps, key = { it.packageName }) { app ->
+                            Box(
+                                modifier = Modifier.height(86.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LauncherAppTile(
+                                    app = app,
+                                    showLabel = true,
+                                    textColor = Color.White,
+                                    onClick = {
+                                        openGroupId = null
+                                        onLaunchApp(app.packageName)
+                                    },
+                                    onLongClick = onOpenSettings
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1076,12 +1517,111 @@ private fun IconGridHomeLayout(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LauncherGroupTile(
+    group: AppGroupUi,
+    showLabel: Boolean,
+    isLight: Boolean,
+    textColor: Color,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val folderBg = if (isLight) Color(0xFF0F172A).copy(alpha = 0.10f) else Color.White.copy(alpha = 0.22f)
+    val folderBorder = if (isLight) Color(0xFF0F172A).copy(alpha = 0.16f) else Color.White.copy(alpha = 0.25f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(folderBg)
+                .border(1.dp, folderBorder, RoundedCornerShape(14.dp))
+                .padding(5.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                for (row in 0 until 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        for (col in 0 until 2) {
+                            val app = group.apps.getOrNull(row * 2 + col)
+                            Box(
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (app?.icon != null) {
+                                    Image(
+                                        bitmap = app.icon,
+                                        contentDescription = null,
+                                        modifier = Modifier
+                                            .size(17.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                    )
+                                } else if (app != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(17.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = app.label.take(1).uppercase(),
+                                            color = Color.White,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showLabel) {
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = group.name,
+                color = textColor,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
 @Composable
 private fun TextOnlyHomeLayout(
     uiState: LauncherUiState,
+    isLight: Boolean,
     onLaunchApp: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val textColor = if (isLight) Color(0xFF0F172A) else Color.White
+    val rowDivider = if (isLight) Color(0xFF0F172A).copy(alpha = 0.12f) else Color.White.copy(alpha = 0.09f)
+    val sectionDivider = if (isLight) Color(0xFF0F172A).copy(alpha = 0.28f) else Color.White.copy(alpha = 0.28f)
+
     Column(modifier = modifier.padding(horizontal = 6.dp)) {
         // Scrollable A-Z app names above
         LazyColumn(
@@ -1102,21 +1642,21 @@ private fun TextOnlyHomeLayout(
                 ) {
                     Text(
                         text = app.label,
-                        color = Color.White.copy(alpha = 0.94f),
+                        color = textColor.copy(alpha = 0.94f),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                HorizontalDivider(color = Color.White.copy(alpha = 0.09f))
+                HorizontalDivider(color = rowDivider)
             }
         }
 
         HorizontalDivider(
             modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
             thickness = 1.5.dp,
-            color = Color.White.copy(alpha = 0.28f)
+            color = sectionDivider
         )
 
         // Pinned 6 static apps at the bottom using the exact same unboxed text-row styling
@@ -1134,7 +1674,7 @@ private fun TextOnlyHomeLayout(
                 ) {
                     Text(
                         text = app?.label ?: "Slot \${slotIndex + 1}",
-                        color = Color.White.copy(alpha = if (app != null) 0.94f else 0.4f),
+                        color = textColor.copy(alpha = if (app != null) 0.94f else 0.42f),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -1142,7 +1682,7 @@ private fun TextOnlyHomeLayout(
                     )
                 }
                 if (slotIndex < 5) {
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.09f))
+                    HorizontalDivider(color = rowDivider)
                 }
             }
         }
@@ -1154,6 +1694,7 @@ private fun TextOnlyHomeLayout(
 private fun LauncherAppTile(
     app: AppInfo,
     showLabel: Boolean,
+    textColor: Color,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1195,7 +1736,7 @@ private fun LauncherAppTile(
             Spacer(modifier = Modifier.height(5.dp))
             Text(
                 text = app.label,
-                color = Color.White,
+                color = textColor,
                 fontSize = 11.sp,
                 lineHeight = 13.sp,
                 maxLines = 1,
@@ -1210,23 +1751,26 @@ private fun LauncherAppTile(
     {
       path: `app/src/main/java/${pkgPath}/ui/WidgetScreen.kt`,
       language: 'kotlin',
-      description: 'Left-to-right swipe Widget Screen supporting built-in cards and native Android AppWidgetHost widgets',
+      description: 'Left-to-right swipe Widget Screen hosting widgets solely from installed Android apps via AppWidgetHost',
       content: `package ${pkg}.ui
 
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
 import android.view.ViewGroup
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -1234,12 +1778,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -1255,26 +1800,31 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun WidgetScreen(
     uiState: LauncherUiState,
     appWidgetHost: AppWidgetHost,
-    onRequestPickWidget: () -> Unit,
+    onRequestAddAppWidget: (AppWidgetProviderInfo) -> Unit,
     onRemoveWidget: (Int) -> Unit,
-    onSaveQuickNote: (String) -> Unit,
     onBackToHome: () -> Unit
 ) {
     val context = LocalContext.current
+    val pm = context.packageManager
     val appWidgetManager = remember { AppWidgetManager.getInstance(context) }
     val scrollState = rememberScrollState()
-    var noteDraft by remember(uiState.quickNote) { mutableStateOf(uiState.quickNote) }
+    var showPickerDialog by remember { mutableStateOf(false) }
 
-    val timeString = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-    val dateString = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date())
+    val availableProviders = remember(showPickerDialog) {
+        if (!showPickerDialog) emptyList()
+        else appWidgetManager.installedProviders.sortedBy { info ->
+            val appName = runCatching {
+                val appInfo = pm.getApplicationInfo(info.provider.packageName, 0)
+                pm.getApplicationLabel(appInfo).toString()
+            }.getOrElse { info.provider.packageName }
+            appName.lowercase()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1291,12 +1841,19 @@ fun WidgetScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Widgets",
-                color = Color.White,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            Column {
+                Text(
+                    text = "App Widgets",
+                    color = Color.White,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Widgets hosted from your installed apps",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.sp
+                )
+            }
             TextButton(onClick = onBackToHome) {
                 Text("Home", color = Color.White)
                 Icon(
@@ -1307,58 +1864,34 @@ fun WidgetScreen(
             }
         }
 
-        // Built-in Clock Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.14f)),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(18.dp)) {
+        if (uiState.widgetIds.isEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.12f)),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(
-                    text = timeString,
-                    color = Color.White,
-                    fontSize = 42.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = dateString,
-                    color = Color.White.copy(alpha = 0.8f),
-                    fontSize = 14.sp
+                    text = "No app widgets added yet. Tap Add Widget from Your Apps below to pick a widget from your own installed apps.",
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(18.dp)
                 )
             }
         }
 
-        // Built-in Quick Scratchpad Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.14f)),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Quick Note",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = noteDraft,
-                    onValueChange = {
-                        noteDraft = it.take(2000)
-                        onSaveQuickNote(noteDraft)
-                    },
-                    placeholder = { Text("Jot down a note...", color = Color.White.copy(alpha = 0.5f)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 3
-                )
-            }
-        }
-
-        // Hosted Native Android Widgets
+        // Hosted Widgets Provided Strictly by Installed Apps
         uiState.widgetIds.forEach { widgetId ->
             val info = appWidgetManager.getAppWidgetInfo(widgetId)
             if (info != null) {
+                val sourceAppLabel = remember(info.provider.packageName) {
+                    runCatching {
+                        val appInfo = pm.getApplicationInfo(info.provider.packageName, 0)
+                        pm.getApplicationLabel(appInfo).toString()
+                    }.getOrNull()
+                }
+                val widgetTitle = info.loadLabel(pm)
+                val widgetHeightDp = (info.minHeight.takeIf { it > 0 } ?: 180).coerceIn(110, 320).dp
+
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.12f)),
                     shape = RoundedCornerShape(20.dp),
@@ -1371,15 +1904,16 @@ fun WidgetScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = info.loadLabel(context.packageManager),
-                                color = Color.White.copy(alpha = 0.85f),
-                                fontSize = 12.sp
+                                text = if (sourceAppLabel != null) "\$sourceAppLabel · \$widgetTitle" else widgetTitle,
+                                color = Color.White.copy(alpha = 0.88f),
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
                             )
                             IconButton(onClick = { onRemoveWidget(widgetId) }) {
                                 Icon(
                                     imageVector = Icons.Outlined.DeleteOutline,
                                     contentDescription = "Remove Widget",
-                                    tint = Color.White.copy(alpha = 0.75f)
+                                    tint = Color.White.copy(alpha = 0.78f)
                                 )
                             }
                         }
@@ -1396,7 +1930,7 @@ fun WidgetScreen(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(180.dp)
+                                .height(widgetHeightDp)
                         )
                     }
                 }
@@ -1404,13 +1938,57 @@ fun WidgetScreen(
         }
 
         Button(
-            onClick = onRequestPickWidget,
+            onClick = { showPickerDialog = true },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp)
         ) {
             Icon(imageVector = Icons.Outlined.Add, contentDescription = null)
-            Text(text = " Add Android Widget", modifier = Modifier.padding(vertical = 4.dp))
+            Text(text = " Add Widget from Your Apps", modifier = Modifier.padding(vertical = 4.dp))
         }
+    }
+
+    if (showPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showPickerDialog = false },
+            title = { Text("Choose App Widget") },
+            text = {
+                LazyColumn(modifier = Modifier.height(380.dp)) {
+                    items(availableProviders, key = { "\${it.provider.packageName}/\${it.provider.className}" }) { info ->
+                        val appLabel = runCatching {
+                            val appInfo = pm.getApplicationInfo(info.provider.packageName, 0)
+                            pm.getApplicationLabel(appInfo).toString()
+                        }.getOrElse { info.provider.packageName }
+                        val widgetLabel = info.loadLabel(pm)
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showPickerDialog = false
+                                    onRequestAddAppWidget(info)
+                                }
+                                .padding(vertical = 10.dp, horizontal = 6.dp)
+                        ) {
+                            Text(
+                                text = widgetLabel,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = appLabel,
+                                fontSize = 12.sp
+                            )
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPickerDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 `,
@@ -1422,9 +2000,13 @@ fun WidgetScreen(
       content: `package ${pkg}.ui
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -1432,19 +2014,28 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -1459,11 +2050,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ${pkg}.data.LauncherPreferences
+import ${pkg}.model.AppInfo
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1473,13 +2068,47 @@ fun SettingsScreen(
     onSelectLayoutMode: (String) -> Unit,
     onSelectStaticSlot: (Int, String) -> Unit,
     onMoveStaticSlot: (Int, Int) -> Unit,
+    onCreateGroup: (String) -> Unit,
+    onDeleteGroup: (String) -> Unit,
+    onToggleAppInGroup: (String, String) -> Unit,
     onToggleHidden: (String) -> Unit,
+    onSetHiddenPassword: (String) -> Unit,
+    onClearHiddenPassword: () -> Unit,
+    onVerifyHiddenPassword: (String, (Boolean) -> Unit) -> Unit,
     onSetShowLabels: (Boolean) -> Unit,
-    onSetExcludeStatic: (Boolean) -> Unit
+    onSetExcludeStatic: (Boolean) -> Unit,
+    onSetGrayscaleMode: (Boolean) -> Unit,
+    onSelectWallpaper: (String) -> Unit,
+    onPickLockScreenImage: () -> Unit
 ) {
     val context = LocalContext.current
     var pickingSlotIndex by remember { mutableIntStateOf(-1) }
+    var editingGroupId by remember { mutableStateOf<String?>(null) }
+    var newGroupName by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
+    var hiddenDialogMode by remember { mutableStateOf<String?>(null) }
+    var targetUnhideApp by remember { mutableStateOf<AppInfo?>(null) }
+    var currentPwdInput by remember { mutableStateOf("") }
+    var newPwdInput by remember { mutableStateOf("") }
+    var confirmPwdInput by remember { mutableStateOf("") }
+    var passwordError by remember { mutableStateOf("") }
+
+    fun closePasswordDialog() {
+        hiddenDialogMode = null
+        targetUnhideApp = null
+        currentPwdInput = ""
+        newPwdInput = ""
+        confirmPwdInput = ""
+        passwordError = ""
+    }
+
+    val isDefaultHomeApp = remember {
+        runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_HOME) }
+            val resolved = context.packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            resolved?.activityInfo?.packageName == context.packageName
+        }.getOrDefault(false)
+    }
 
     val filteredApps = remember(uiState.allApps, searchQuery) {
         if (searchQuery.isBlank()) uiState.allApps
@@ -1518,9 +2147,17 @@ fun SettingsScreen(
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Set as Default Phone Launcher")
+                    Text(
+                        if (isDefaultHomeApp) "Default Phone Launcher (Active)"
+                        else "Set as Default Phone Launcher"
+                    )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Tip: You can hide Android Settings in Hidden Apps and lock Hidden Apps with a password below.",
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
             }
 
             item {
@@ -1595,6 +2232,78 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "App Groups (Icon Mode)",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Group apps into folders in Icon Grid mode. Names-Only view stays ungrouped A–Z.",
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = newGroupName,
+                        onValueChange = { newGroupName = it.take(30) },
+                        label = { Text("New group name") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (newGroupName.isNotBlank()) {
+                                onCreateGroup(newGroupName)
+                                newGroupName = ""
+                            }
+                        }
+                    ) {
+                        Text("Add")
+                    }
+                }
+            }
+
+            items(uiState.appGroups, key = { it.id }) { group ->
+                val visibleCount = group.packages.count { !uiState.hiddenPackages.contains(it) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { editingGroupId = group.id }
+                        .padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = group.name, fontWeight = FontWeight.Medium)
+                        Text(
+                            text = "\$visibleCount apps · Tap to choose apps",
+                            fontSize = 12.sp
+                        )
+                    }
+                    IconButton(onClick = { onDeleteGroup(group.id) }) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete group"
+                        )
+                    }
+                }
+                HorizontalDivider()
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Greyscale mode (monochrome)")
+                    Switch(checked = uiState.grayscaleMode, onCheckedChange = onSetGrayscaleMode)
+                }
                 if (uiState.layoutMode == LauncherPreferences.MODE_GRID_ICONS) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1616,17 +2325,134 @@ fun SettingsScreen(
                         onCheckedChange = onSetExcludeStatic
                     )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Home Wallpaper (Solid Pastels)",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Solid pastel colors only. Images are reserved for the Lock Screen.",
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(LauncherPreferences.PASTEL_WALLPAPERS, key = { it.id }) { wp ->
+                        val selected = uiState.wallpaperOption.id == wp.id
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelectWallpaper(wp.id) }
+                                .padding(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(wp.argbHex))
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) Color(0xFF2563EB) else Color.Gray.copy(alpha = 0.35f),
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(text = wp.label, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onPickLockScreenImage,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Choose Photo from Photos (Lock Screen Only)")
+                }
+                Text(
+                    text = "Opens your Photos / Gallery to set an image on the Lock Screen only.",
+                    fontSize = 11.sp
+                )
+                Spacer(modifier = Modifier.height(14.dp))
                 Text(
                     text = "Hidden Apps",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Apps turned on below are hidden from both scrollable apps and static 6 slots.",
+                    text = "Tap any app below to hide it at any time. Removing an app from Hidden Apps requires your password and confirmation when enabled.",
                     fontSize = 12.sp
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Outlined.Lock, contentDescription = null)
+                                Text(
+                                    text = if (uiState.hasHiddenPassword) {
+                                        "Password active to remove hidden apps"
+                                    } else {
+                                        "Protect removing hidden apps"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            if (!uiState.hasHiddenPassword) {
+                                Button(
+                                    onClick = {
+                                        currentPwdInput = ""
+                                        newPwdInput = ""
+                                        confirmPwdInput = ""
+                                        passwordError = ""
+                                        hiddenDialogMode = "set"
+                                    }
+                                ) {
+                                    Text("Set Password")
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            currentPwdInput = ""
+                                            newPwdInput = ""
+                                            confirmPwdInput = ""
+                                            passwordError = ""
+                                            hiddenDialogMode = "change"
+                                        }
+                                    ) {
+                                        Text("Change")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            currentPwdInput = ""
+                                            newPwdInput = ""
+                                            confirmPwdInput = ""
+                                            passwordError = ""
+                                            hiddenDialogMode = "remove_password"
+                                        }
+                                    ) {
+                                        Text("Remove")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
@@ -1638,10 +2464,22 @@ fun SettingsScreen(
 
             items(filteredApps, key = { it.packageName }) { app ->
                 val isHidden = uiState.hiddenPackages.contains(app.packageName)
+                val handleToggleHidden = {
+                    if (!isHidden) {
+                        onToggleHidden(app.packageName)
+                    } else if (uiState.hasHiddenPassword) {
+                        targetUnhideApp = app
+                        currentPwdInput = ""
+                        passwordError = ""
+                        hiddenDialogMode = "unhide_password"
+                    } else {
+                        onToggleHidden(app.packageName)
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onToggleHidden(app.packageName) }
+                        .clickable { handleToggleHidden() }
                         .padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -1652,7 +2490,7 @@ fun SettingsScreen(
                     }
                     Switch(
                         checked = isHidden,
-                        onCheckedChange = { onToggleHidden(app.packageName) }
+                        onCheckedChange = { handleToggleHidden() }
                     )
                 }
             }
@@ -1681,6 +2519,249 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { pickingSlotIndex = -1 }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    val editingGroup = uiState.appGroups.firstOrNull { it.id == editingGroupId }
+    if (editingGroup != null) {
+        AlertDialog(
+            onDismissRequest = { editingGroupId = null },
+            title = { Text("\${editingGroup.name} Apps") },
+            text = {
+                LazyColumn(modifier = Modifier.height(340.dp)) {
+                    items(uiState.nonHiddenApps, key = { it.packageName }) { app ->
+                        val checked = editingGroup.packages.contains(app.packageName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleAppInGroup(editingGroup.id, app.packageName) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { onToggleAppInGroup(editingGroup.id, app.packageName) }
+                            )
+                            Text(
+                                text = app.label,
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { editingGroupId = null }) {
+                    Text("Done")
+                }
+            }
+        )
+    }
+
+    val dialogMode = hiddenDialogMode
+    if (dialogMode != null) {
+        val appToUnhide = targetUnhideApp
+        AlertDialog(
+            onDismissRequest = { closePasswordDialog() },
+            title = {
+                Text(
+                    when (dialogMode) {
+                        "set" -> "Set Hidden Apps Password"
+                        "change" -> "Change Password"
+                        "remove_password" -> "Remove Password"
+                        "unhide_password" -> "Remove from Hidden Apps"
+                        else -> "Confirm Removal"
+                    }
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (dialogMode) {
+                        "set" -> {
+                            Text(
+                                text = "Apps can still be hidden at any time. Removing an app from Hidden Apps will ask for this password and confirmation.",
+                                fontSize = 13.sp
+                            )
+                            OutlinedTextField(
+                                value = newPwdInput,
+                                onValueChange = {
+                                    newPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Password (4+ chars)") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = confirmPwdInput,
+                                onValueChange = {
+                                    confirmPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Confirm password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        "change" -> {
+                            OutlinedTextField(
+                                value = currentPwdInput,
+                                onValueChange = {
+                                    currentPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Current password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = newPwdInput,
+                                onValueChange = {
+                                    newPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("New password (4+ chars)") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = confirmPwdInput,
+                                onValueChange = {
+                                    confirmPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Confirm new password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        "remove_password" -> {
+                            Text(
+                                text = "Enter your current password to turn off password protection for removing hidden apps.",
+                                fontSize = 13.sp
+                            )
+                            OutlinedTextField(
+                                value = currentPwdInput,
+                                onValueChange = {
+                                    currentPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Current password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        "unhide_password" -> {
+                            Text(
+                                text = "Enter password to remove \${appToUnhide?.label ?: "this app"} from Hidden Apps.",
+                                fontSize = 13.sp
+                            )
+                            OutlinedTextField(
+                                value = currentPwdInput,
+                                onValueChange = {
+                                    currentPwdInput = it
+                                    passwordError = ""
+                                },
+                                label = { Text("Password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Remove \${appToUnhide?.label ?: "this app"} from Hidden Apps? It will appear on your Home Screen again.",
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                    if (passwordError.isNotBlank()) {
+                        Text(text = passwordError, color = Color(0xFFDC2626), fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when (dialogMode) {
+                            "set" -> {
+                                val trimmed = newPwdInput.trim()
+                                when {
+                                    trimmed.length < 4 -> passwordError = "Minimum 4 characters"
+                                    newPwdInput != confirmPwdInput -> passwordError = "Passwords do not match"
+                                    else -> {
+                                        onSetHiddenPassword(trimmed)
+                                        closePasswordDialog()
+                                    }
+                                }
+                            }
+                            "change" -> {
+                                val trimmed = newPwdInput.trim()
+                                when {
+                                    trimmed.length < 4 -> passwordError = "Minimum 4 characters"
+                                    newPwdInput != confirmPwdInput -> passwordError = "New passwords do not match"
+                                    else -> {
+                                        onVerifyHiddenPassword(currentPwdInput) { ok ->
+                                            if (ok) {
+                                                onSetHiddenPassword(trimmed)
+                                                closePasswordDialog()
+                                            } else {
+                                                passwordError = "Incorrect current password"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "remove_password" -> {
+                                onVerifyHiddenPassword(currentPwdInput) { ok ->
+                                    if (ok) {
+                                        onClearHiddenPassword()
+                                        closePasswordDialog()
+                                    } else {
+                                        passwordError = "Incorrect password"
+                                    }
+                                }
+                            }
+                            "unhide_password" -> {
+                                onVerifyHiddenPassword(currentPwdInput) { ok ->
+                                    if (ok) {
+                                        currentPwdInput = ""
+                                        passwordError = ""
+                                        hiddenDialogMode = "unhide_confirm"
+                                    } else {
+                                        passwordError = "Incorrect password"
+                                    }
+                                }
+                            }
+                            else -> {
+                                appToUnhide?.let { onToggleHidden(it.packageName) }
+                                closePasswordDialog()
+                            }
+                        }
+                    }
+                ) {
+                    Text(
+                        when (dialogMode) {
+                            "set" -> "Save Password"
+                            "change" -> "Update Password"
+                            "remove_password" -> "Confirm Remove"
+                            "unhide_password" -> "Next"
+                            else -> "Confirm Remove"
+                        }
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { closePasswordDialog() }) {
                     Text("Cancel")
                 }
             }
@@ -1733,18 +2814,26 @@ fun RailLauncherTheme(
       content: `package ${pkg}
 
 import android.app.Activity
+import android.app.WallpaperManager
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import ${pkg}.ui.LauncherRoot
 import ${pkg}.ui.LauncherViewModel
 import ${pkg}.ui.theme.RailLauncherTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -1754,6 +2843,27 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val APPWIDGET_HOST_ID = 1024
+    }
+
+    private val pickLockWallpaperLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val ok = runCatching {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    WallpaperManager.getInstance(this@MainActivity)
+                        .setStream(stream, null, true, WallpaperManager.FLAG_LOCK)
+                } ?: throw IllegalStateException("Unable to read selected image")
+            }.isSuccess
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) "Lock screen photo updated" else "Could not update lock screen photo",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     private val configureWidgetLauncher = registerForActivityResult(
@@ -1771,26 +2881,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val pickWidgetLauncher = registerForActivityResult(
+    private val bindWidgetLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val widgetId = result.data!!.getIntExtra(
-                AppWidgetManager.EXTRA_APPWIDGET_ID,
-                AppWidgetManager.INVALID_APPWIDGET_ID
-            )
-            if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                val info = appWidgetManager.getAppWidgetInfo(widgetId)
-                if (info?.configure != null) {
-                    val configIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
-                        component = info.configure
-                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
-                    }
-                    configureWidgetLauncher.launch(configIntent)
-                } else {
-                    viewModel.addWidgetId(widgetId)
-                }
-            }
+        val widgetId = result.data?.getIntExtra(
+            AppWidgetManager.EXTRA_APPWIDGET_ID,
+            AppWidgetManager.INVALID_APPWIDGET_ID
+        ) ?: AppWidgetManager.INVALID_APPWIDGET_ID
+
+        if (result.resultCode == Activity.RESULT_OK && widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            val info = appWidgetManager.getAppWidgetInfo(widgetId)
+            launchConfigureOrAddWidget(widgetId, info)
+        } else if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            appWidgetHost.deleteAppWidgetId(widgetId)
         }
     }
 
@@ -1806,7 +2909,13 @@ class MainActivity : ComponentActivity() {
                 LauncherRoot(
                     viewModel = viewModel,
                     appWidgetHost = appWidgetHost,
-                    onRequestPickWidget = { launchWidgetPicker() }
+                    onRequestAddAppWidget = { provider -> bindSelectedAppWidget(provider) },
+                    onRequestDeleteAppWidget = { widgetId -> appWidgetHost.deleteAppWidgetId(widgetId) },
+                    onRequestPickLockScreenImage = {
+                        pickLockWallpaperLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    }
                 )
             }
         }
@@ -1827,12 +2936,35 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshInstalledApps()
     }
 
-    private fun launchWidgetPicker() {
+    private fun bindSelectedAppWidget(provider: AppWidgetProviderInfo) {
         val widgetId = appWidgetHost.allocateAppWidgetId()
-        val pickIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
-            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+        val bound = appWidgetManager.bindAppWidgetIdIfAllowed(widgetId, provider.provider)
+        if (bound) {
+            launchConfigureOrAddWidget(widgetId, provider)
+        } else {
+            val bindIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND).apply {
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, provider.provider)
+            }
+            bindWidgetLauncher.launch(bindIntent)
         }
-        pickWidgetLauncher.launch(pickIntent)
+    }
+
+    private fun launchConfigureOrAddWidget(widgetId: Int, info: AppWidgetProviderInfo?) {
+        if (info?.configure != null) {
+            val configIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                component = info.configure
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
+            }
+            val started = runCatching {
+                configureWidgetLauncher.launch(configIntent)
+            }.isSuccess
+            if (!started) {
+                viewModel.addWidgetId(widgetId)
+            }
+        } else {
+            viewModel.addWidgetId(widgetId)
+        }
     }
 }
 `,

@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -7,27 +8,44 @@ import {
   BatteryCharging,
   Calendar as CalendarIcon,
   Check,
+  CheckSquare,
   ChevronRight,
+  Clock,
   CloudSun,
   Eye,
   EyeOff,
+  FolderPlus,
+  ImagePlus,
+  Lock,
   Pause,
   Play,
+  Plus,
   Search,
   Settings,
   Signal,
   SkipForward,
+  StickyNote,
+  Trash2,
+  Unlock,
   Wifi,
   X,
 } from 'lucide-react';
-import {WALLPAPERS} from '../data/defaultApps';
+import {
+  INSTALLED_APP_WIDGETS,
+  LOCK_SCREEN_WALLPAPERS,
+  WALLPAPERS,
+} from '../data/defaultApps';
 import {
   AndroidApp,
+  AppGroup,
   LauncherConfig,
   LauncherLayoutMode,
+  LockScreenWallpaperId,
   WallpaperId,
   WidgetId,
 } from '../types/launcher';
+import {generateRandomSaltHex, hashPasswordWithSalt} from '../utils/hashUtils';
+import {readPhotoAsDataUrl} from '../utils/imagePicker';
 import {AppIconGlyph} from './AppIconGlyph';
 
 interface PhoneSimulatorProps {
@@ -37,7 +55,7 @@ interface PhoneSimulatorProps {
 }
 
 type PhonePage = 'widgets' | 'home';
-type PhoneSettingsTab = 'static' | 'hidden' | 'display';
+type PhoneSettingsTab = 'static' | 'groups' | 'hidden' | 'display';
 
 const TRACKS = [
   {title: 'Midnight Telemetry', artist: 'Kiasmos'},
@@ -51,13 +69,172 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   onChangeConfig,
 }) => {
   const [activePage, setActivePage] = useState<PhonePage>('home');
+  const [lockScreenOpen, setLockScreenOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<PhoneSettingsTab>('static');
   const [pickingSlotIndex, setPickingSlotIndex] = useState<number | null>(null);
+  const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [newGroupName, setNewGroupName] = useState('');
   const [hiddenSearch, setHiddenSearch] = useState('');
   const [launchedApp, setLaunchedApp] = useState<AndroidApp | null>(null);
+  const [widgetPickerOpen, setWidgetPickerOpen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [trackIndex, setTrackIndex] = useState(0);
+  const lockPhotoInputRef = useRef<HTMLInputElement | null>(null);
+
+  const hasHiddenPassword = Boolean(config.settingsLockHash && config.settingsLockSalt);
+
+  type PhonePasswordModal =
+    | null
+    | {type: 'set'}
+    | {type: 'change'}
+    | {type: 'remove_password'}
+    | {type: 'unhide'; app: AndroidApp; step: 'password' | 'confirm'};
+
+  const [phonePasswordModal, setPhonePasswordModal] = useState<PhonePasswordModal>(null);
+  const [phoneCurrentPwd, setPhoneCurrentPwd] = useState('');
+  const [phoneNewPwd, setPhoneNewPwd] = useState('');
+  const [phoneConfirmPwd, setPhoneConfirmPwd] = useState('');
+  const [phonePasswordError, setPhonePasswordError] = useState('');
+
+  const closePhonePasswordModal = () => {
+    setPhonePasswordModal(null);
+    setPhoneCurrentPwd('');
+    setPhoneNewPwd('');
+    setPhoneConfirmPwd('');
+    setPhonePasswordError('');
+  };
+
+  useEffect(() => {
+    if (!settingsOpen) {
+      closePhonePasswordModal();
+    }
+  }, [settingsOpen]);
+
+  const handlePhonePasswordModalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phonePasswordModal) return;
+    setPhonePasswordError('');
+
+    if (phonePasswordModal.type === 'set') {
+      if (phoneNewPwd.trim().length < 4) {
+        setPhonePasswordError('Minimum 4 characters');
+        return;
+      }
+      if (phoneNewPwd !== phoneConfirmPwd) {
+        setPhonePasswordError('Passwords do not match');
+        return;
+      }
+      const salt = generateRandomSaltHex();
+      const hash = await hashPasswordWithSalt(phoneNewPwd, salt);
+      onChangeConfig((prev) => ({
+        ...prev,
+        settingsLockSalt: salt,
+        settingsLockHash: hash,
+      }));
+      closePhonePasswordModal();
+      return;
+    }
+
+    if (phonePasswordModal.type === 'change') {
+      const currentHash = await hashPasswordWithSalt(
+        phoneCurrentPwd,
+        config.settingsLockSalt,
+      );
+      if (currentHash !== config.settingsLockHash) {
+        setPhonePasswordError('Current password is incorrect');
+        return;
+      }
+      if (phoneNewPwd.trim().length < 4) {
+        setPhonePasswordError('Minimum 4 characters');
+        return;
+      }
+      if (phoneNewPwd !== phoneConfirmPwd) {
+        setPhonePasswordError('Passwords do not match');
+        return;
+      }
+      const salt = generateRandomSaltHex();
+      const hash = await hashPasswordWithSalt(phoneNewPwd, salt);
+      onChangeConfig((prev) => ({
+        ...prev,
+        settingsLockSalt: salt,
+        settingsLockHash: hash,
+      }));
+      closePhonePasswordModal();
+      return;
+    }
+
+    if (phonePasswordModal.type === 'remove_password') {
+      const currentHash = await hashPasswordWithSalt(
+        phoneCurrentPwd,
+        config.settingsLockSalt,
+      );
+      if (currentHash !== config.settingsLockHash) {
+        setPhonePasswordError('Incorrect password');
+        return;
+      }
+      onChangeConfig((prev) => ({
+        ...prev,
+        settingsLockSalt: '',
+        settingsLockHash: '',
+      }));
+      closePhonePasswordModal();
+      return;
+    }
+
+    if (phonePasswordModal.type === 'unhide') {
+      if (phonePasswordModal.step === 'password') {
+        const candidateHash = await hashPasswordWithSalt(
+          phoneCurrentPwd,
+          config.settingsLockSalt,
+        );
+        if (candidateHash !== config.settingsLockHash) {
+          setPhonePasswordError('Incorrect password');
+          return;
+        }
+        setPhoneCurrentPwd('');
+        setPhonePasswordModal({
+          type: 'unhide',
+          app: phonePasswordModal.app,
+          step: 'confirm',
+        });
+      } else {
+        toggleHidden(phonePasswordModal.app.id);
+        closePhonePasswordModal();
+      }
+    }
+  };
+
+  const handlePhoneHiddenClick = (app: AndroidApp) => {
+    const isCurrentlyHidden = hiddenSet.has(app.id);
+    if (!isCurrentlyHidden) {
+      toggleHidden(app.id);
+      return;
+    }
+    if (hasHiddenPassword) {
+      closePhonePasswordModal();
+      setPhonePasswordModal({type: 'unhide', app, step: 'password'});
+      return;
+    }
+    toggleHidden(app.id);
+  };
+
+  const handlePickLockPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await readPhotoAsDataUrl(file);
+      onChangeConfig((prev) => ({
+        ...prev,
+        customLockScreenPhoto: dataUrl,
+        lockScreenWallpaper: 'custom_photo',
+      }));
+    } catch {
+      // Ignore invalid non-image selections
+    }
+  };
 
   // Measure exact 6-row height so 6 rows down x 4 columns across fit cleanly in Grid mode
   const gridContainerRef = useRef<HTMLDivElement | null>(null);
@@ -88,8 +265,22 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const [dragOffsetPx, setDragOffsetPx] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
 
-  const wallpaper = WALLPAPERS[config.wallpaper];
+  const wallpaper = WALLPAPERS[config.wallpaper] ?? WALLPAPERS.pastel_sage;
+  const hasCustomLockPhoto =
+    config.lockScreenWallpaper === 'custom_photo' && Boolean(config.customLockScreenPhoto);
+  const lockPreset =
+    config.lockScreenWallpaper !== 'custom_photo'
+      ? LOCK_SCREEN_WALLPAPERS[config.lockScreenWallpaper] ?? LOCK_SCREEN_WALLPAPERS.alpine_slate
+      : null;
+  const lockImageSrc = hasCustomLockPhoto
+    ? config.customLockScreenPhoto
+    : lockPreset?.image ?? '';
   const isLightWallpaper = wallpaper.isLight;
+  const isLightLock = hasCustomLockPhoto
+    ? false
+    : lockPreset?.image
+      ? lockPreset.isLight
+      : wallpaper.isLight;
 
   const appById = useMemo(() => new Map(apps.map((a) => [a.id, a])), [apps]);
   const hiddenSet = useMemo(() => new Set(config.hiddenAppIds), [config.hiddenAppIds]);
@@ -126,8 +317,56 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
     [apps, hiddenSet],
   );
 
+  // Icon-mode App Groups: exclude hidden apps (and optionally static 6 apps) from folder tiles
+  const visibleGroups = useMemo(() => {
+    const visibleStaticSet = new Set(
+      config.staticAppIds.filter((id) => !hiddenSet.has(id)).slice(0, 6),
+    );
+    return config.appGroups
+      .map((group) => {
+        const memberApps = group.appIds
+          .filter((id) => {
+            if (hiddenSet.has(id)) return false;
+            if (config.excludeStaticFromScrollGrid && visibleStaticSet.has(id)) {
+              return false;
+            }
+            return true;
+          })
+          .map((id) => appById.get(id))
+          .filter((a): a is AndroidApp => Boolean(a))
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'}));
+        return {group, apps: memberApps};
+      })
+      .filter((entry) => entry.apps.length > 0);
+  }, [config.appGroups, config.staticAppIds, config.excludeStaticFromScrollGrid, hiddenSet, appById]);
+
+  const groupedGridAppIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of visibleGroups) {
+      for (const app of entry.apps) {
+        ids.add(app.id);
+      }
+    }
+    return ids;
+  }, [visibleGroups]);
+
+  const ungroupedGridApps = useMemo(
+    () => scrollableApps.filter((app) => !groupedGridAppIdSet.has(app.id)),
+    [scrollableApps, groupedGridAppIdSet],
+  );
+
+  const openGroupEntry = useMemo(
+    () => visibleGroups.find((entry) => entry.group.id === openGroupId) ?? null,
+    [visibleGroups, openGroupId],
+  );
+
+  const editingGroup = useMemo(
+    () => config.appGroups.find((g) => g.id === editingGroupId) ?? null,
+    [config.appGroups, editingGroupId],
+  );
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (settingsOpen || launchedApp) return;
+    if (settingsOpen || launchedApp || openGroupId || lockScreenOpen || widgetPickerOpen) return;
     const target = e.target as HTMLElement;
     if (target.closest('textarea, input, button')) return;
     dragStartRef.current = {
@@ -244,16 +483,75 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   };
 
   const toggleWidget = (widgetId: WidgetId) => {
-    onChangeConfig((prev) => ({
-      ...prev,
-      widgets: prev.widgets.map((w) =>
-        w.id === widgetId ? {...w, enabled: !w.enabled} : w,
-      ),
-    }));
+    onChangeConfig((prev) => {
+      const exists = prev.widgets.some((w) => w.id === widgetId);
+      const nextWidgets = exists
+        ? prev.widgets.map((w) =>
+            w.id === widgetId ? {...w, enabled: !w.enabled} : w,
+          )
+        : [...prev.widgets, {id: widgetId, enabled: true}];
+      return {...prev, widgets: nextWidgets};
+    });
   };
 
+  const activeAppWidgets = useMemo(
+    () =>
+      INSTALLED_APP_WIDGETS.filter(
+        (item) => config.widgets.find((w) => w.id === item.id)?.enabled ?? false,
+      ),
+    [config.widgets],
+  );
+
   const setLayoutMode = (mode: LauncherLayoutMode) => {
+    setOpenGroupId(null);
     onChangeConfig((prev) => ({...prev, layoutMode: mode}));
+  };
+
+  const createGroup = (rawName: string) => {
+    const cleanName = rawName.replace(/[\r\n<>]/g, '').trim().slice(0, 30);
+    if (!cleanName) return;
+    const id = `group_${Date.now().toString(36)}`;
+    const nextGroup: AppGroup = {id, name: cleanName, appIds: []};
+    onChangeConfig((prev) => ({
+      ...prev,
+      appGroups: [...prev.appGroups, nextGroup],
+    }));
+    setNewGroupName('');
+    setEditingGroupId(id);
+  };
+
+  const deleteGroup = (groupId: string) => {
+    onChangeConfig((prev) => ({
+      ...prev,
+      appGroups: prev.appGroups.filter((g) => g.id !== groupId),
+    }));
+    if (editingGroupId === groupId) setEditingGroupId(null);
+    if (openGroupId === groupId) setOpenGroupId(null);
+  };
+
+  const toggleAppInGroup = (groupId: string, appId: string) => {
+    onChangeConfig((prev) => {
+      const target = prev.appGroups.find((g) => g.id === groupId);
+      if (!target) return prev;
+      const alreadyInTarget = target.appIds.includes(appId);
+      return {
+        ...prev,
+        appGroups: prev.appGroups.map((g) => {
+          if (g.id === groupId) {
+            return {
+              ...g,
+              appIds: alreadyInTarget
+                ? g.appIds.filter((id) => id !== appId)
+                : [...g.appIds, appId],
+            };
+          }
+          // Keep single-group membership in Icon Mode so apps aren't duplicated across folders
+          return alreadyInTarget
+            ? g
+            : {...g, appIds: g.appIds.filter((id) => id !== appId)};
+        }),
+      };
+    });
   };
 
   const filteredSettingsApps = useMemo(() => {
@@ -275,48 +573,76 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const mutedTone = isLightWallpaper && activePage === 'home' ? 'text-slate-700' : 'text-white/75';
   const dividerColor =
     isLightWallpaper && activePage === 'home' ? 'border-slate-900/15' : 'border-white/15';
+  const homeHoverTone = isLightWallpaper ? 'hover:bg-slate-900/8' : 'hover:bg-white/10';
+  const fullDateText = now.toLocaleDateString([], {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  });
 
   return (
     <div className="flex flex-col items-center select-none">
       {/* Quick Simulator Controls Above Phone */}
-      <div className="flex items-center justify-between w-full max-w-[356px] mb-2.5 px-1">
+      <div className="flex items-center justify-between gap-2 w-full max-w-[356px] mb-2.5 px-1">
         <div className="flex items-center gap-1 p-1 bg-slate-200/80 rounded-lg">
           <button
             type="button"
             onClick={() => {
               setSettingsOpen(false);
               setLaunchedApp(null);
-              setActivePage('widgets');
+              setOpenGroupId(null);
+              setLockScreenOpen(true);
             }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activePage === 'widgets' && !settingsOpen
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              lockScreenOpen && !settingsOpen
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Widget Screen
+            Lock
           </button>
           <button
             type="button"
             onClick={() => {
+              setLockScreenOpen(false);
               setSettingsOpen(false);
               setLaunchedApp(null);
-              setActivePage('home');
+              setOpenGroupId(null);
+              setActivePage('widgets');
             }}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              activePage === 'home' && !settingsOpen
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              !lockScreenOpen && activePage === 'widgets' && !settingsOpen
                 ? 'bg-white text-slate-900 shadow-sm'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Home Screen
+            Widgets
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setLockScreenOpen(false);
+              setSettingsOpen(false);
+              setLaunchedApp(null);
+              setOpenGroupId(null);
+              setActivePage('home');
+            }}
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              !lockScreenOpen && activePage === 'home' && !settingsOpen
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Home
           </button>
         </div>
 
         <button
           type="button"
           onClick={() => {
+            setLockScreenOpen(false);
             setLaunchedApp(null);
+            setOpenGroupId(null);
             setSettingsOpen((prev) => !prev);
           }}
           className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
@@ -325,13 +651,12 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
           }`}
         >
-          {settingsOpen ? 'Close Settings' : 'Launcher Settings'}
+          {settingsOpen ? 'Close Settings' : 'Settings'}
         </button>
       </div>
 
-      {/* Home Layout View Switcher */}
-      <div className="flex items-center justify-between w-full max-w-[356px] mb-3 px-1">
-        <span className="text-xs text-slate-500">Home View</span>
+      {/* Home Layout View Switcher & Greyscale Toggle */}
+      <div className="flex items-center justify-between gap-2 w-full max-w-[356px] mb-3 px-1">
         <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 rounded-lg">
           <button
             type="button"
@@ -342,7 +667,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Icons Grid (6×4)
+            Icons (6×4)
           </button>
           <button
             type="button"
@@ -353,54 +678,65 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Names Only (Bottom 6)
+            Names Only
           </button>
         </div>
+
+        <button
+          type="button"
+          aria-pressed={config.grayscaleMode}
+          onClick={() =>
+            onChangeConfig((prev) => ({
+              ...prev,
+              grayscaleMode: !prev.grayscaleMode,
+            }))
+          }
+          className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+            config.grayscaleMode
+              ? 'bg-slate-900 text-white border-slate-900'
+              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+          }`}
+        >
+          Greyscale {config.grayscaleMode ? 'On' : 'Off'}
+        </button>
       </div>
 
       {/* Realistic Android Hardware Bezel */}
       <div className="relative w-[356px] h-[724px] rounded-[46px] bg-slate-900 p-[11px] shadow-2xl shadow-slate-900/20 ring-1 ring-slate-800">
         {/* Camera Punch Hole */}
-        <div className="pointer-events-none absolute top-[21px] left-1/2 -translate-x-1/2 z-40 w-3.5 h-3.5 rounded-full bg-slate-950 ring-1 ring-slate-800" />
+        <div className="pointer-events-none absolute top-[21px] left-1/2 -translate-x-1/2 z-50 w-3.5 h-3.5 rounded-full bg-slate-950 ring-1 ring-slate-800" />
 
-        {/* Inner Screen */}
+        {/* Inner Screen (applies Greyscale filter across entire launcher when enabled) */}
         <div
-          className="relative w-full h-full rounded-[36px] overflow-hidden bg-slate-950 flex flex-col"
+          className={`relative w-full h-full rounded-[36px] overflow-hidden bg-slate-950 flex flex-col transition-[filter] duration-200 ${
+            config.grayscaleMode ? 'grayscale' : ''
+          }`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
         >
-          {/* Wallpaper Layer */}
-          {wallpaper.image ? (
-            <img
-              src={wallpaper.image}
-              alt={`${wallpaper.name} wallpaper`}
-              referrerPolicy="no-referrer"
-              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-            />
-          ) : (
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{backgroundColor: wallpaper.swatch}}
-            />
-          )}
-
-          {/* Readability Scrim */}
+          {/* Solid Pastel Home Wallpaper Layer (No images on Home Screen) */}
           <div
-            className={`absolute inset-0 pointer-events-none transition-colors duration-200 ${
-              activePage === 'widgets'
-                ? 'bg-slate-950/55 backdrop-blur-[2px]'
-                : isLightWallpaper
-                  ? 'bg-white/25'
-                  : 'bg-slate-950/32'
-            }`}
+            className="absolute inset-0 pointer-events-none transition-colors duration-200"
+            style={{backgroundColor: wallpaper.swatch}}
           />
+
+          {/* Contrast Scrim for Widget Screen only */}
+          {activePage === 'widgets' && !lockScreenOpen && (
+            <div className="absolute inset-0 pointer-events-none transition-colors duration-200 bg-slate-950/55 backdrop-blur-[2px]" />
+          )}
 
           {/* Android Status Bar */}
           <div
             className={`relative z-30 flex items-center justify-between px-6 pt-3 pb-1.5 text-[11px] font-medium tabular-nums ${
-              settingsOpen || launchedApp ? 'text-slate-900' : textTone
+              settingsOpen || launchedApp
+                ? 'text-slate-900'
+                : lockScreenOpen
+                  ? isLightLock
+                    ? 'text-slate-900'
+                    : 'text-white'
+                  : textTone
             }`}
           >
             <span>{timeText}</span>
@@ -421,15 +757,15 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                 transform: `translateX(calc(${baseTranslatePct}% + ${dragOffsetPx}px))`,
               }}
             >
-              {/* PAGE 0 (LEFT): WIDGET SCREEN */}
+              {/* PAGE 0 (LEFT): WIDGET SCREEN (INSTALLED APP WIDGETS ONLY) */}
               <div className="w-1/2 h-full flex flex-col px-4 pt-2 pb-3 overflow-y-auto launcher-scroll">
                 <div className="flex items-center justify-between mb-3">
                   <div>
                     <h2 className="text-base font-semibold text-white tracking-tight">
-                      Widgets
+                      App Widgets
                     </h2>
                     <p className="text-[11px] text-white/65">
-                      Swipe left to return home
+                      Hosted from your installed apps
                     </p>
                   </div>
                   <button
@@ -443,118 +779,171 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                 </div>
 
                 <div className="space-y-3 pb-3">
-                  {config.widgets.filter((w) => w.enabled).length === 0 && (
-                    <div className="rounded-2xl bg-white/10 p-5 text-center text-white/80 text-xs">
-                      No widgets enabled. Open Launcher Settings to turn widgets back on.
+                  {activeAppWidgets.length === 0 && (
+                    <div className="rounded-2xl bg-white/10 border border-white/10 p-5 text-center text-white/80 text-xs">
+                      No app widgets added yet. Tap Add App Widget below to choose widgets from your installed apps.
                     </div>
                   )}
 
-                  {config.widgets.find((w) => w.id === 'clock_weather')?.enabled && (
-                    <div className="rounded-2xl bg-white/12 backdrop-blur-md p-4 text-white border border-white/10">
-                      <div className="flex items-start justify-between">
-                        <div>
-                          <div className="text-4xl font-semibold tracking-tight tabular-nums leading-none">
-                            {timeText}
-                          </div>
-                          <div className="text-xs text-white/75 mt-1.5">{dateText}</div>
-                        </div>
-                        <div className="flex items-center gap-2 text-right">
-                          <CloudSun className="w-5 h-5 text-amber-300" />
-                          <div>
-                            <div className="text-sm font-semibold tabular-nums">19°C</div>
-                            <div className="text-[10px] text-white/70">Clear</div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {config.widgets.find((w) => w.id === 'calendar')?.enabled && (
-                    <div className="rounded-2xl bg-white/12 backdrop-blur-md p-4 text-white border border-white/10">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-white/90 mb-2.5">
-                        <CalendarIcon className="w-3.5 h-3.5 text-sky-300" />
-                        <span>Today Agenda</span>
-                      </div>
-                      <div className="space-y-2 text-xs">
-                        <div className="flex items-center justify-between">
-                          <span className="text-white/90 truncate pr-2">Design review</span>
-                          <span className="text-white/60 tabular-nums shrink-0">14:30</span>
-                        </div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-white/90 truncate pr-2">Gym session</span>
-                          <span className="text-white/60 tabular-nums shrink-0">18:00</span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {config.widgets.find((w) => w.id === 'media')?.enabled && (
-                    <div className="rounded-2xl bg-white/12 backdrop-blur-md p-4 text-white border border-white/10">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold truncate">
-                            {TRACKS[trackIndex].title}
-                          </div>
-                          <div className="text-[11px] text-white/70 truncate">
-                            {TRACKS[trackIndex].artist}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setIsPlaying((p) => !p)}
-                            aria-label={isPlaying ? 'Pause' : 'Play'}
-                            className="w-9 h-9 rounded-full bg-white/20 hover:bg-white/30 flex items-center justify-center transition-colors"
-                          >
-                            {isPlaying ? (
-                              <Pause className="w-4 h-4" />
-                            ) : (
-                              <Play className="w-4 h-4 ml-0.5" />
+                  {activeAppWidgets.map((item) => {
+                    const sourceApp = appById.get(item.appId);
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-2xl bg-white/12 backdrop-blur-md p-3.5 text-white border border-white/10"
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-2.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {sourceApp && (
+                              <AppIconGlyph
+                                iconKey={sourceApp.iconKey}
+                                accentColor={sourceApp.accentColor}
+                                surfaceColor={sourceApp.surfaceColor}
+                                size="xs"
+                              />
                             )}
-                          </button>
+                            <span className="text-[11px] font-medium text-white/85 truncate">
+                              {sourceApp?.name ?? 'App'} · {item.widgetName}
+                            </span>
+                          </div>
                           <button
                             type="button"
-                            onClick={() => setTrackIndex((i) => (i + 1) % TRACKS.length)}
-                            aria-label="Next track"
-                            className="w-8 h-8 rounded-full hover:bg-white/15 flex items-center justify-center transition-colors"
+                            onClick={() => toggleWidget(item.id)}
+                            aria-label={`Remove ${item.widgetName} widget`}
+                            className="w-6 h-6 rounded-full hover:bg-white/15 flex items-center justify-center text-white/70 hover:text-white shrink-0"
                           >
-                            <SkipForward className="w-4 h-4" />
+                            <X className="w-3.5 h-3.5" />
                           </button>
                         </div>
-                      </div>
-                    </div>
-                  )}
 
-                  {config.widgets.find((w) => w.id === 'notes')?.enabled && (
-                    <div className="rounded-2xl bg-white/12 backdrop-blur-md p-3.5 text-white border border-white/10">
-                      <div className="text-xs font-semibold text-white/90 mb-1.5">
-                        Quick Note
+                        {item.id === 'weather_forecast' && (
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <div className="text-2xl font-semibold tabular-nums leading-none">
+                                19°C
+                              </div>
+                              <div className="text-[11px] text-white/75 mt-1">
+                                Mostly Clear · H:22° L:13°
+                              </div>
+                            </div>
+                            <CloudSun className="w-7 h-7 text-amber-300 shrink-0" />
+                          </div>
+                        )}
+
+                        {item.id === 'calendar_agenda' && (
+                          <div className="space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between">
+                              <span className="flex items-center gap-1.5 text-white/90 truncate pr-2">
+                                <CalendarIcon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                                <span className="truncate">Design review</span>
+                              </span>
+                              <span className="text-white/60 tabular-nums shrink-0">14:30</span>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="flex items-center gap-1.5 text-white/90 truncate pr-2">
+                                <CalendarIcon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                                <span className="truncate">Gym session</span>
+                              </span>
+                              <span className="text-white/60 tabular-nums shrink-0">18:00</span>
+                            </div>
+                          </div>
+                        )}
+
+                        {item.id === 'spotify_player' && (
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold truncate">
+                                {TRACKS[trackIndex].title}
+                              </div>
+                              <div className="text-[11px] text-white/70 truncate">
+                                {TRACKS[trackIndex].artist}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setIsPlaying((p) => !p)}
+                                aria-label={isPlaying ? 'Pause' : 'Play'}
+                                className="w-8 h-8 rounded-full bg-white/20 hover:bg-white/30 flex items-center justify-center transition-colors"
+                              >
+                                {isPlaying ? (
+                                  <Pause className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5 ml-0.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setTrackIndex((i) => (i + 1) % TRACKS.length)}
+                                aria-label="Next track"
+                                className="w-8 h-8 rounded-full hover:bg-white/15 flex items-center justify-center transition-colors"
+                              >
+                                <SkipForward className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {item.id === 'keep_note' && (
+                          <div className="flex items-start gap-2 text-xs text-white/85">
+                            <StickyNote className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                            <div className="leading-relaxed">
+                              Pick up groceries after 5 PM · Check flight confirmation
+                            </div>
+                          </div>
+                        )}
+
+                        {item.id === 'tasks_list' && (
+                          <div className="space-y-1.5 text-xs text-white/90">
+                            <div className="flex items-center gap-2">
+                              <CheckSquare className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                              <span className="truncate">Send weekly update</span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <CheckSquare className="w-3.5 h-3.5 text-white/50 shrink-0" />
+                              <span className="truncate">Book dentist checkup</span>
+                            </div>
+                          </div>
+                        )}
+
+                        {item.id === 'clock_world' && (
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <div className="text-2xl font-semibold tabular-nums leading-none">
+                                {timeText}
+                              </div>
+                              <div className="text-[11px] text-white/75 mt-1">
+                                {dateText} · Alarm 07:00
+                              </div>
+                            </div>
+                            <Clock className="w-6 h-6 text-sky-300 shrink-0" />
+                          </div>
+                        )}
+
+                        {item.id === 'fitness_rings' && (
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <div className="text-lg font-semibold tabular-nums leading-none">
+                                6,420 steps
+                              </div>
+                              <div className="text-[11px] text-white/75 mt-1">
+                                42 active min today
+                              </div>
+                            </div>
+                            <Activity className="w-6 h-6 text-emerald-300 shrink-0" />
+                          </div>
+                        )}
                       </div>
-                      <textarea
-                        value={config.quickNote}
-                        maxLength={2000}
-                        onChange={(e) =>
-                          onChangeConfig((prev) => ({
-                            ...prev,
-                            quickNote: e.target.value.slice(0, 2000),
-                          }))
-                        }
-                        rows={3}
-                        placeholder="Type a quick reminder..."
-                        className="w-full bg-black/20 rounded-xl p-2.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:ring-1 focus:ring-white/40 resize-none"
-                      />
-                    </div>
-                  )}
+                    );
+                  })}
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setSettingsTab('display');
-                      setSettingsOpen(true);
-                    }}
-                    className="w-full py-2.5 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium transition-colors"
+                    onClick={() => setWidgetPickerOpen(true)}
+                    className="w-full py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-medium transition-colors flex items-center justify-center gap-1.5"
                   >
-                    Manage Widgets in Settings
+                    <Plus className="w-3.5 h-3.5" />
+                    Add App Widget
                   </button>
                 </div>
               </div>
@@ -609,7 +998,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                             <button
                               type="button"
                               onClick={() => setLaunchedApp(app)}
-                              className="w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl hover:bg-white/10 active:scale-95 transition-all px-0.5"
+                              className={`w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl ${homeHoverTone} active:scale-95 transition-all px-0.5`}
                             >
                               <AppIconGlyph
                                 iconKey={app.iconKey}
@@ -647,12 +1036,46 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         className="grid grid-cols-3"
                         style={{gridAutoRows: `${rowHeight}px`}}
                       >
-                        {scrollableApps.map((app) => (
+                        {visibleGroups.map(({group, apps: memberApps}) => (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => setOpenGroupId(group.id)}
+                            className={`w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl ${homeHoverTone} active:scale-95 transition-all px-0.5`}
+                          >
+                            <div
+                              className={`w-11 h-11 rounded-[14px] p-1 grid grid-cols-2 grid-rows-2 gap-[2px] place-items-center backdrop-blur-md border shadow-sm shrink-0 ${
+                                isLightWallpaper
+                                  ? 'bg-slate-900/12 border-slate-900/15'
+                                  : 'bg-white/20 border-white/25'
+                              }`}
+                            >
+                              {memberApps.slice(0, 4).map((member) => (
+                                <AppIconGlyph
+                                  key={member.id}
+                                  iconKey={member.iconKey}
+                                  accentColor={member.accentColor}
+                                  surfaceColor={member.surfaceColor}
+                                  size="xs"
+                                />
+                              ))}
+                            </div>
+                            {config.showAppLabels && (
+                              <span
+                                className={`text-[10px] leading-tight font-medium truncate max-w-[68px] ${textTone}`}
+                              >
+                                {group.name}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+
+                        {ungroupedGridApps.map((app) => (
                           <button
                             key={app.id}
                             type="button"
                             onClick={() => setLaunchedApp(app)}
-                            className="w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl hover:bg-white/10 active:scale-95 transition-all px-0.5"
+                            className={`w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl ${homeHoverTone} active:scale-95 transition-all px-0.5`}
                           >
                             <AppIconGlyph
                               iconKey={app.iconKey}
@@ -671,7 +1094,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         ))}
                       </div>
 
-                      {scrollableApps.length === 0 && (
+                      {visibleGroups.length === 0 && ungroupedGridApps.length === 0 && (
                         <div className={`h-full flex items-center justify-center text-center px-4 text-xs ${mutedTone}`}>
                           All remaining apps are in Hidden Apps.
                         </div>
@@ -689,7 +1112,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                             key={app.id}
                             type="button"
                             onClick={() => setLaunchedApp(app)}
-                            className={`w-full min-h-[38px] flex items-center justify-between px-2.5 py-1.5 text-left rounded-lg hover:bg-white/10 active:scale-[0.99] transition-all ${textTone}`}
+                            className={`w-full min-h-[38px] flex items-center justify-between px-2.5 py-1.5 text-left rounded-lg ${homeHoverTone} active:scale-[0.99] transition-all ${textTone}`}
                           >
                             <span className="text-[15px] font-medium tracking-tight truncate">
                               {app.name}
@@ -781,6 +1204,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               aria-label="Home gesture bar"
               onClick={() => {
                 setLaunchedApp(null);
+                setOpenGroupId(null);
                 setSettingsOpen(false);
                 setActivePage('home');
               }}
@@ -794,6 +1218,62 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
             />
           </div>
 
+          {/* OPEN GROUP FOLDER OVERLAY (ICON MODE) */}
+          {openGroupEntry && !settingsOpen && !launchedApp && (
+            <div
+              className="absolute inset-0 z-30 bg-slate-950/55 backdrop-blur-sm flex items-center justify-center p-5"
+              onClick={() => setOpenGroupId(null)}
+            >
+              <div
+                className="w-full max-w-[292px] rounded-[28px] bg-slate-900/92 border border-white/15 p-4 text-white shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between mb-3 px-1">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold truncate">
+                      {openGroupEntry.group.name}
+                    </h3>
+                    <p className="text-[11px] text-white/60 tabular-nums">
+                      {openGroupEntry.apps.length} apps
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOpenGroupId(null)}
+                    aria-label="Close folder"
+                    className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5 text-white" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-y-3 gap-x-1 max-h-[320px] overflow-y-auto launcher-scroll py-1">
+                  {openGroupEntry.apps.map((app) => (
+                    <button
+                      key={app.id}
+                      type="button"
+                      onClick={() => {
+                        setOpenGroupId(null);
+                        setLaunchedApp(app);
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 py-1.5 rounded-xl hover:bg-white/10 active:scale-95 transition-all"
+                    >
+                      <AppIconGlyph
+                        iconKey={app.iconKey}
+                        accentColor={app.accentColor}
+                        surfaceColor={app.surfaceColor}
+                        size="md"
+                      />
+                      <span className="text-[10px] leading-tight font-medium truncate max-w-[74px] text-white/95">
+                        {app.name}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* IN-PHONE LAUNCHER SETTINGS OVERLAY */}
           {settingsOpen && (
             <div className="absolute inset-0 top-8 z-30 bg-slate-50 text-slate-900 flex flex-col rounded-t-[28px] shadow-xl">
@@ -803,6 +1283,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                     type="button"
                     onClick={() => {
                       setPickingSlotIndex(null);
+                      setEditingGroupId(null);
                       setSettingsOpen(false);
                     }}
                     className="w-8 h-8 rounded-full hover:bg-slate-200/70 flex items-center justify-center"
@@ -818,11 +1299,11 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               </div>
 
               {/* Settings Sub-Tabs */}
-              <div className="grid grid-cols-3 gap-1 p-1.5 mx-3 mt-2.5 bg-slate-200/75 rounded-xl shrink-0">
+              <div className="grid grid-cols-4 gap-1 p-1.5 mx-3 mt-2.5 bg-slate-200/75 rounded-xl shrink-0">
                 <button
                   type="button"
                   onClick={() => setSettingsTab('static')}
-                  className={`py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                  className={`py-1.5 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap ${
                     settingsTab === 'static'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600'
@@ -832,19 +1313,30 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSettingsTab('groups')}
+                  className={`py-1.5 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                    settingsTab === 'groups'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Groups
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSettingsTab('hidden')}
-                  className={`py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                  className={`py-1.5 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap ${
                     settingsTab === 'hidden'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600'
                   }`}
                 >
-                  Hidden Apps
+                  Hidden
                 </button>
                 <button
                   type="button"
                   onClick={() => setSettingsTab('display')}
-                  className={`py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                  className={`py-1.5 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap ${
                     settingsTab === 'display'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600'
@@ -922,10 +1414,149 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                   </>
                 )}
 
-                {settingsTab === 'hidden' && (
+                {settingsTab === 'groups' && (
                   <>
                     <p className="text-[11px] text-slate-500 mb-2">
-                      All installed apps are visible by default. Apps added here are hidden from both scrollable and static slots.
+                      Group apps into folders in Icon Mode. Names-Only view always keeps apps ungrouped A–Z.
+                    </p>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        createGroup(newGroupName);
+                      }}
+                      className="flex items-center gap-1.5 mb-2.5"
+                    >
+                      <input
+                        type="text"
+                        maxLength={30}
+                        value={newGroupName}
+                        onChange={(e) =>
+                          setNewGroupName(e.target.value.replace(/[\r\n<>]/g, ''))
+                        }
+                        placeholder="New group name..."
+                        className="flex-1 min-w-0 px-3 py-2 text-xs bg-white border border-slate-200 rounded-xl focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!newGroupName.trim()}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium rounded-xl bg-slate-900 text-white disabled:opacity-40 hover:bg-slate-800 transition-colors shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add
+                      </button>
+                    </form>
+
+                    {config.appGroups.length === 0 ? (
+                      <div className="bg-white border border-slate-200 rounded-xl p-4 text-center text-xs text-slate-500">
+                        No groups yet. Create a folder above to group icons on your Home screen.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {config.appGroups.map((group) => {
+                          const visibleMembers = group.appIds.filter(
+                            (id) => !hiddenSet.has(id) && appById.has(id),
+                          );
+                          return (
+                            <div
+                              key={group.id}
+                              className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2.5"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setEditingGroupId(group.id)}
+                                className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+                              >
+                                <div className="w-9 h-9 rounded-[11px] bg-slate-100 border border-slate-200 p-0.5 grid grid-cols-2 grid-rows-2 gap-[2px] place-items-center shrink-0">
+                                  {visibleMembers.slice(0, 4).map((id) => {
+                                    const app = appById.get(id);
+                                    if (!app) return null;
+                                    return (
+                                      <AppIconGlyph
+                                        key={id}
+                                        iconKey={app.iconKey}
+                                        accentColor={app.accentColor}
+                                        surfaceColor={app.surfaceColor}
+                                        size="xs"
+                                      />
+                                    );
+                                  })}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-semibold text-slate-900 truncate">
+                                    {group.name}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 tabular-nums">
+                                    {visibleMembers.length} apps · Tap to edit
+                                  </div>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteGroup(group.id)}
+                                aria-label={`Delete group ${group.name}`}
+                                className="w-7 h-7 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-600 flex items-center justify-center shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {settingsTab === 'hidden' && (
+                  <>
+                    <div className="bg-white border border-slate-200 rounded-xl p-2.5 mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-slate-700 flex items-center gap-1.5 min-w-0">
+                        <Lock className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        <span className="truncate">
+                          {hasHiddenPassword ? 'Password on unhiding' : 'Unhide unlocked'}
+                        </span>
+                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!hasHiddenPassword ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closePhonePasswordModal();
+                              setPhonePasswordModal({type: 'set'});
+                            }}
+                            className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-slate-900 text-white"
+                          >
+                            Set Password
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                closePhonePasswordModal();
+                                setPhonePasswordModal({type: 'change'});
+                              }}
+                              className="px-2 py-1 text-[10px] font-medium rounded-lg border border-slate-200 text-slate-700"
+                            >
+                              Change
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                closePhonePasswordModal();
+                                setPhonePasswordModal({type: 'remove_password'});
+                              }}
+                              className="px-2 py-1 text-[10px] font-medium rounded-lg border border-red-200 text-red-600"
+                            >
+                              Remove
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-slate-500 mb-2">
+                      Tap any app to hide it anytime. {hasHiddenPassword ? 'Unhiding a hidden app asks for your password and confirmation.' : 'Set a password above to lock unhiding.'}
                     </p>
                     <div className="relative mb-2">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -944,7 +1575,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                           <button
                             key={app.id}
                             type="button"
-                            onClick={() => toggleHidden(app.id)}
+                            onClick={() => handlePhoneHiddenClick(app)}
                             className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-slate-50 transition-colors"
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
@@ -970,13 +1601,13 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                             >
                               {isHidden ? (
                                 <>
-                                  <EyeOff className="w-3.5 h-3.5" />
+                                  {hasHiddenPassword ? <Lock className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                                   Hidden
                                 </>
                               ) : (
                                 <>
                                   <Eye className="w-3.5 h-3.5" />
-                                  Show
+                                  Hide
                                 </>
                               )}
                             </span>
@@ -1030,6 +1661,22 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                     </div>
 
                     <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
+                      <label className="flex items-center justify-between px-3 py-2.5 cursor-pointer">
+                        <span className="text-xs font-medium text-slate-800 pr-2">
+                          Greyscale mode (monochrome)
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={config.grayscaleMode}
+                          onChange={(e) =>
+                            onChangeConfig((prev) => ({
+                              ...prev,
+                              grayscaleMode: e.target.checked,
+                            }))
+                          }
+                          className="accent-blue-600 w-4 h-4 shrink-0"
+                        />
+                      </label>
                       {config.layoutMode === 'grid_icons' && (
                         <label className="flex items-center justify-between px-3 py-2.5 cursor-pointer">
                           <span className="text-xs font-medium text-slate-800">
@@ -1067,10 +1714,13 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                     </div>
 
                     <div className="bg-white border border-slate-200 rounded-xl p-3">
-                      <div className="text-xs font-semibold text-slate-800 mb-2">
-                        Wallpaper
+                      <div className="text-xs font-semibold text-slate-800">
+                        Home Wallpaper (Solid Pastels)
                       </div>
-                      <div className="grid grid-cols-3 gap-2">
+                      <p className="text-[10px] text-slate-500 mt-0.5 mb-2">
+                        Solid colors only — no images on Home Screen.
+                      </p>
+                      <div className="grid grid-cols-4 gap-2">
                         {(Object.keys(WALLPAPERS) as WallpaperId[]).map((wpId) => {
                           const wp = WALLPAPERS[wpId];
                           const active = config.wallpaper === wpId;
@@ -1081,20 +1731,17 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                               onClick={() =>
                                 onChangeConfig((prev) => ({...prev, wallpaper: wpId}))
                               }
-                              className={`p-1.5 rounded-lg border text-center transition-colors ${
+                              className={`p-1 rounded-lg border text-center transition-colors ${
                                 active
                                   ? 'border-blue-600 bg-blue-50/50'
                                   : 'border-slate-200 hover:border-slate-300'
                               }`}
                             >
                               <div
-                                className="w-full h-10 rounded-md mb-1 bg-cover bg-center"
-                                style={{
-                                  backgroundColor: wp.swatch,
-                                  backgroundImage: wp.image ? `url(${wp.image})` : undefined,
-                                }}
+                                className="w-full h-7 rounded-md mb-1 border border-black/5"
+                                style={{backgroundColor: wp.swatch}}
                               />
-                              <div className="text-[10px] font-medium text-slate-700 truncate">
+                              <div className="text-[9px] font-medium text-slate-700 truncate">
                                 {wp.name}
                               </div>
                             </button>
@@ -1103,28 +1750,252 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                       </div>
                     </div>
 
-                    <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
-                      <div className="px-3 py-2 text-xs font-semibold text-slate-800">
-                        Widget Screen Cards
-                      </div>
-                      {config.widgets.map((widget) => (
-                        <label
-                          key={widget.id}
-                          className="flex items-center justify-between px-3 py-2.5 cursor-pointer"
+                    <div className="bg-white border border-slate-200 rounded-xl p-3">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-semibold text-slate-800">
+                          Lock Screen Background
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            setLockScreenOpen(true);
+                          }}
+                          className="text-[10px] font-medium text-blue-600 hover:underline"
                         >
-                          <span className="text-xs text-slate-700">{widget.title}</span>
-                          <input
-                            type="checkbox"
-                            checked={widget.enabled}
-                            onChange={() => toggleWidget(widget.id)}
-                            className="accent-blue-600 w-4 h-4"
-                          />
-                        </label>
-                      ))}
+                          Preview
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-slate-500 mb-2">
+                        Choose a photo from your Photos for the Lock Screen only.
+                      </p>
+                      <input
+                        ref={lockPhotoInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handlePickLockPhoto}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => lockPhotoInputRef.current?.click()}
+                        className="w-full mb-2 py-2 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-800 flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5 text-blue-600" />
+                        {config.customLockScreenPhoto
+                          ? 'Change Photo from Photos'
+                          : 'Choose Photo from Photos'}
+                      </button>
+                      <div className="grid grid-cols-3 gap-2">
+                        {config.customLockScreenPhoto && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeConfig((prev) => ({
+                                ...prev,
+                                lockScreenWallpaper: 'custom_photo',
+                              }))
+                            }
+                            className={`p-1.5 rounded-lg border text-center transition-colors ${
+                              config.lockScreenWallpaper === 'custom_photo'
+                                ? 'border-blue-600 bg-blue-50/50'
+                                : 'border-slate-200 hover:border-slate-300'
+                            }`}
+                          >
+                            <div
+                              className="w-full h-9 rounded-md mb-1 bg-cover bg-center border border-black/5"
+                              style={{
+                                backgroundImage: `url(${config.customLockScreenPhoto})`,
+                              }}
+                            />
+                            <div className="text-[9px] font-medium text-slate-700 truncate">
+                              My Photo
+                            </div>
+                          </button>
+                        )}
+                        {(Object.keys(LOCK_SCREEN_WALLPAPERS) as (keyof typeof LOCK_SCREEN_WALLPAPERS)[]).map(
+                          (lockId) => {
+                            const item = LOCK_SCREEN_WALLPAPERS[lockId];
+                            const active = config.lockScreenWallpaper === lockId;
+                            return (
+                              <button
+                                key={lockId}
+                                type="button"
+                                onClick={() =>
+                                  onChangeConfig((prev) => ({
+                                    ...prev,
+                                    lockScreenWallpaper: lockId as LockScreenWallpaperId,
+                                  }))
+                                }
+                                className={`p-1.5 rounded-lg border text-center transition-colors ${
+                                  active
+                                    ? 'border-blue-600 bg-blue-50/50'
+                                    : 'border-slate-200 hover:border-slate-300'
+                                }`}
+                              >
+                                <div
+                                  className="w-full h-9 rounded-md mb-1 bg-cover bg-center border border-black/5"
+                                  style={{
+                                    backgroundColor: item.swatch || wallpaper.swatch,
+                                    backgroundImage: item.image
+                                      ? `url(${item.image})`
+                                      : undefined,
+                                  }}
+                                />
+                                <div className="text-[9px] font-medium text-slate-700 truncate">
+                                  {item.name}
+                                </div>
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl p-3">
+                      <div className="text-xs font-semibold text-slate-800">
+                        App Widgets
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        Widgets come from your installed apps. Swipe left-to-right to the Widget Screen to add or remove them.
+                      </p>
                     </div>
                   </div>
                 )}
               </div>
+
+              {/* Password & Confirmation Dialog inside Phone Settings */}
+              {phonePasswordModal && (
+                <div className="absolute inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+                  <form
+                    onSubmit={handlePhonePasswordModalSubmit}
+                    className="w-full bg-white rounded-2xl p-4 shadow-2xl space-y-2.5 border border-slate-200"
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                      <Lock className="w-3.5 h-3.5 text-slate-700" />
+                      <span>
+                        {phonePasswordModal.type === 'set' && 'Set Password'}
+                        {phonePasswordModal.type === 'change' && 'Change Password'}
+                        {phonePasswordModal.type === 'remove_password' && 'Remove Password'}
+                        {phonePasswordModal.type === 'unhide' &&
+                          (phonePasswordModal.step === 'password'
+                            ? `Unhide ${phonePasswordModal.app.name}`
+                            : `Confirm Unhide`)}
+                      </span>
+                    </div>
+
+                    {phonePasswordModal.type === 'set' && (
+                      <>
+                        <p className="text-[11px] text-slate-500">
+                          Required before removing an app from Hidden Apps.
+                        </p>
+                        <input
+                          type="password"
+                          value={phoneNewPwd}
+                          onChange={(e) => setPhoneNewPwd(e.target.value)}
+                          placeholder="Password (4+ chars)..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                        <input
+                          type="password"
+                          value={phoneConfirmPwd}
+                          onChange={(e) => setPhoneConfirmPwd(e.target.value)}
+                          placeholder="Confirm password..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </>
+                    )}
+
+                    {phonePasswordModal.type === 'change' && (
+                      <>
+                        <input
+                          type="password"
+                          value={phoneCurrentPwd}
+                          onChange={(e) => setPhoneCurrentPwd(e.target.value)}
+                          placeholder="Current password..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                        <input
+                          type="password"
+                          value={phoneNewPwd}
+                          onChange={(e) => setPhoneNewPwd(e.target.value)}
+                          placeholder="New password (4+ chars)..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                        <input
+                          type="password"
+                          value={phoneConfirmPwd}
+                          onChange={(e) => setPhoneConfirmPwd(e.target.value)}
+                          placeholder="Confirm new password..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </>
+                    )}
+
+                    {phonePasswordModal.type === 'remove_password' && (
+                      <>
+                        <p className="text-[11px] text-slate-500">
+                          Enter current password to confirm removal.
+                        </p>
+                        <input
+                          type="password"
+                          value={phoneCurrentPwd}
+                          onChange={(e) => setPhoneCurrentPwd(e.target.value)}
+                          placeholder="Current password..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </>
+                    )}
+
+                    {phonePasswordModal.type === 'unhide' && phonePasswordModal.step === 'password' && (
+                      <>
+                        <p className="text-[11px] text-slate-500">
+                          Enter password to remove {phonePasswordModal.app.name} from Hidden Apps.
+                        </p>
+                        <input
+                          type="password"
+                          value={phoneCurrentPwd}
+                          onChange={(e) => setPhoneCurrentPwd(e.target.value)}
+                          placeholder="Enter password..."
+                          className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                        />
+                      </>
+                    )}
+
+                    {phonePasswordModal.type === 'unhide' && phonePasswordModal.step === 'confirm' && (
+                      <p className="text-xs text-slate-700">
+                        Confirm removing <strong>{phonePasswordModal.app.name}</strong> from Hidden Apps?
+                      </p>
+                    )}
+
+                    {phonePasswordError && (
+                      <p className="text-[11px] text-red-600">{phonePasswordError}</p>
+                    )}
+
+                    <div className="flex items-center justify-end gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={closePhonePasswordModal}
+                        className="px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-200 text-slate-700"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-2.5 py-1.5 text-[11px] font-medium rounded-lg bg-slate-900 text-white"
+                      >
+                        {phonePasswordModal.type === 'unhide'
+                          ? phonePasswordModal.step === 'password'
+                            ? 'Next'
+                            : 'Confirm Remove'
+                          : phonePasswordModal.type === 'remove_password'
+                            ? 'Confirm Remove'
+                            : 'Save'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
 
               {/* Slot App Picker Modal inside Phone (excludes Hidden Apps) */}
               {pickingSlotIndex !== null && (
@@ -1176,6 +2047,65 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                   </div>
                 </div>
               )}
+              {/* Group App Member Picker Modal inside Phone (excludes Hidden Apps) */}
+              {editingGroup && (
+                <div className="absolute inset-0 z-40 bg-slate-900/40 flex items-end">
+                  <div className="w-full h-[80%] bg-white rounded-t-3xl flex flex-col overflow-hidden shadow-2xl">
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                          <FolderPlus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>{editingGroup.name} Apps</span>
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          Tap apps to add or remove from this folder
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingGroupId(null)}
+                        className="w-7 h-7 rounded-full hover:bg-slate-100 flex items-center justify-center shrink-0"
+                      >
+                        <X className="w-4 h-4 text-slate-600" />
+                      </button>
+                    </div>
+                    <div className="flex-1 overflow-y-auto divide-y divide-slate-100 px-2">
+                      {nonHiddenApps.map((app) => {
+                        const inGroup = editingGroup.appIds.includes(app.id);
+                        return (
+                          <button
+                            key={app.id}
+                            type="button"
+                            onClick={() => toggleAppInGroup(editingGroup.id, app.id)}
+                            className="w-full flex items-center justify-between px-2.5 py-2 hover:bg-slate-50 rounded-lg"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <AppIconGlyph
+                                iconKey={app.iconKey}
+                                accentColor={app.accentColor}
+                                surfaceColor={app.surfaceColor}
+                                size="sm"
+                              />
+                              <span className="text-xs font-medium text-slate-900 truncate">
+                                {app.name}
+                              </span>
+                            </div>
+                            <span
+                              className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 ${
+                                inGroup
+                                  ? 'bg-blue-600 text-white'
+                                  : 'border border-slate-300 bg-white'
+                              }`}
+                            >
+                              {inGroup && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1209,14 +2139,153 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               </button>
             </div>
           )}
+          {/* IN-PHONE INSTALLED APP WIDGET PICKER */}
+          {widgetPickerOpen && !settingsOpen && !launchedApp && (
+            <div className="absolute inset-0 z-40 bg-slate-900/45 flex items-end">
+              <div className="w-full h-[78%] bg-white rounded-t-3xl flex flex-col overflow-hidden shadow-2xl">
+                <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">
+                      Add Widget from Your Apps
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      Pick a widget offered by an installed app
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setWidgetPickerOpen(false)}
+                    className="w-7 h-7 rounded-full hover:bg-slate-100 flex items-center justify-center"
+                    aria-label="Close widget picker"
+                  >
+                    <X className="w-4 h-4 text-slate-600" />
+                  </button>
+                </div>
+                <div className="flex-1 overflow-y-auto divide-y divide-slate-100 px-3 py-1">
+                  {INSTALLED_APP_WIDGETS.map((item) => {
+                    const sourceApp = appById.get(item.appId);
+                    const active =
+                      config.widgets.find((w) => w.id === item.id)?.enabled ?? false;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => toggleWidget(item.id)}
+                        className="w-full flex items-center justify-between gap-2.5 py-2.5 px-1 text-left hover:bg-slate-50 rounded-lg"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {sourceApp && (
+                            <AppIconGlyph
+                              iconKey={sourceApp.iconKey}
+                              accentColor={sourceApp.accentColor}
+                              surfaceColor={sourceApp.surfaceColor}
+                              size="sm"
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-900 truncate">
+                              {item.widgetName}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {sourceApp?.name ?? 'App'} · {item.sizeLabel}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-medium rounded-md border shrink-0 ${
+                            active
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-slate-50 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {active ? 'Added' : 'Add'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SIMULATED LOCK SCREEN (IMAGES ALLOWED HERE ONLY) */}
+          {lockScreenOpen && (
+            <div className="absolute inset-0 z-20 flex flex-col justify-between">
+              {lockImageSrc ? (
+                <>
+                  <img
+                    src={lockImageSrc}
+                    alt="Lock screen photo background"
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                  />
+                  <div
+                    className={`absolute inset-0 pointer-events-none ${
+                      hasCustomLockPhoto
+                        ? 'bg-gradient-to-b from-slate-950/45 via-slate-950/15 to-slate-950/50'
+                        : lockPreset?.isLight
+                          ? 'bg-white/25'
+                          : 'bg-slate-950/35'
+                    }`}
+                  />
+                </>
+              ) : (
+                <div
+                  className="absolute inset-0 pointer-events-none"
+                  style={{backgroundColor: wallpaper.swatch}}
+                />
+              )}
+
+              <div
+                className={`relative z-10 flex flex-col items-center pt-16 px-6 text-center ${
+                  isLightLock ? 'text-slate-900' : 'text-white'
+                }`}
+              >
+                <Lock className="w-5 h-5 opacity-75 mb-3" />
+                <div className="text-6xl font-semibold tracking-tight tabular-nums leading-none">
+                  {timeText}
+                </div>
+                <div className="text-sm font-medium mt-2 opacity-85">{fullDateText}</div>
+              </div>
+
+              <div
+                className={`relative z-10 flex flex-col items-center pb-5 px-6 ${
+                  isLightLock ? 'text-slate-900' : 'text-white'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLockScreenOpen(false);
+                    setActivePage('home');
+                  }}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-medium backdrop-blur-md transition-colors mb-3 ${
+                    isLightLock
+                      ? 'bg-slate-900/12 hover:bg-slate-900/20 text-slate-900'
+                      : 'bg-white/18 hover:bg-white/28 text-white'
+                  }`}
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  Tap to Unlock to Home
+                </button>
+                <div
+                  className={`w-24 h-1 rounded-full ${
+                    isLightLock ? 'bg-slate-900/50' : 'bg-white/65'
+                  }`}
+                />
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Subtle Gesture Tip Underneath Phone */}
       <p className="text-xs text-slate-500 mt-3 text-center max-w-[330px]">
-        {config.layoutMode === 'text_only'
-          ? 'Names-only view: scroll app names above, tap your 6 static apps pinned at the bottom, or swipe right for Widgets.'
-          : 'Grid view: drag left-to-right for Widgets, or scroll the right 3 columns independently from the 6 static left apps.'}
+        {lockScreenOpen
+          ? 'Lock Screen preview: photos are allowed here only. Tap Unlock to return to your solid pastel Home Screen.'
+          : config.layoutMode === 'text_only'
+            ? 'Names-only view: scroll app names above, tap your 6 static apps pinned at the bottom, or swipe right for Widgets.'
+            : 'Grid view: drag left-to-right for Widgets, or scroll the right 3 columns independently from the 6 static left apps.'}
       </p>
     </div>
   );

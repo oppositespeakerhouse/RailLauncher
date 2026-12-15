@@ -40,7 +40,7 @@ interface AppIconGlyphProps {
   iconKey: string;
   accentColor: string;
   surfaceColor: string;
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
 const ICON_MAP: Record<string, React.ComponentType<{className?: string; strokeWidth?: number}>> = {
@@ -89,13 +89,22 @@ export const AppIconGlyph: React.FC<AppIconGlyphProps> = ({
   const Icon = ICON_MAP[iconKey] ?? Compass;
 
   const boxSize =
-    size === 'sm'
-      ? 'w-9 h-9 rounded-[11px]'
-      : size === 'lg'
-        ? 'w-14 h-14 rounded-[18px]'
-        : 'w-11 h-11 rounded-[14px]';
+    size === 'xs'
+      ? 'w-[17px] h-[17px] rounded-[5px]'
+      : size === 'sm'
+        ? 'w-9 h-9 rounded-[11px]'
+        : size === 'lg'
+          ? 'w-14 h-14 rounded-[18px]'
+          : 'w-11 h-11 rounded-[14px]';
 
-  const iconSize = size === 'sm' ? 'w-4 h-4' : size === 'lg' ? 'w-7 h-7' : 'w-5 h-5';
+  const iconSize =
+    size === 'xs'
+      ? 'w-2.5 h-2.5'
+      : size === 'sm'
+        ? 'w-4 h-4'
+        : size === 'lg'
+          ? 'w-7 h-7'
+          : 'w-5 h-5';
 
   return (
     <div

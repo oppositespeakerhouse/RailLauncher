@@ -4,8 +4,21 @@ import {BuildGuidePanel} from './components/BuildGuidePanel';
 import {CodeExplorerPanel} from './components/CodeExplorerPanel';
 import {ConfigPanel} from './components/ConfigPanel';
 import {PhoneSimulator} from './components/PhoneSimulator';
-import {DEFAULT_APPS, DEFAULT_LAUNCHER_CONFIG, WALLPAPERS} from './data/defaultApps';
-import {LauncherConfig, LauncherLayoutMode, WallpaperId, WidgetId} from './types/launcher';
+import {
+  DEFAULT_APPS,
+  DEFAULT_LAUNCHER_CONFIG,
+  INSTALLED_APP_WIDGETS,
+  LOCK_SCREEN_WALLPAPERS,
+  WALLPAPERS,
+} from './data/defaultApps';
+import {
+  AppGroup,
+  LauncherConfig,
+  LauncherLayoutMode,
+  LockScreenWallpaperId,
+  WallpaperId,
+  WidgetId,
+} from './types/launcher';
 import {
   downloadAndroidProjectZip,
   sanitizeLauncherName,
@@ -18,8 +31,12 @@ type WorkspaceTab = 'configure' | 'code' | 'guide';
 
 const VALID_APP_IDS = new Set(DEFAULT_APPS.map((a) => a.id));
 const VALID_WALLPAPERS = new Set<WallpaperId>(Object.keys(WALLPAPERS) as WallpaperId[]);
+const VALID_LOCK_WALLPAPERS = new Set<LockScreenWallpaperId>([
+  ...(Object.keys(LOCK_SCREEN_WALLPAPERS) as LockScreenWallpaperId[]),
+  'custom_photo',
+]);
 const VALID_LAYOUT_MODES = new Set<LauncherLayoutMode>(['grid_icons', 'text_only']);
-const VALID_WIDGET_IDS = new Set<WidgetId>(['clock_weather', 'calendar', 'media', 'notes']);
+const VALID_WIDGET_IDS = new Set<WidgetId>(INSTALLED_APP_WIDGETS.map((w) => w.id));
 
 function loadInitialConfig(): LauncherConfig {
   try {
@@ -54,10 +71,55 @@ function loadInitialConfig(): LauncherConfig {
         ).slice(0, 6)
       : DEFAULT_LAUNCHER_CONFIG.staticAppIds;
 
+    let appGroups: AppGroup[] = DEFAULT_LAUNCHER_CONFIG.appGroups;
+    if (Array.isArray(obj.appGroups)) {
+      const seenGroupIds = new Set<string>();
+      const parsedGroups: AppGroup[] = [];
+      for (const item of obj.appGroups) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const g = item as Record<string, unknown>;
+        const id = typeof g.id === 'string' ? g.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : '';
+        const name =
+          typeof g.name === 'string'
+            ? g.name.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, 30)
+            : '';
+        if (!id || !name || seenGroupIds.has(id)) continue;
+        seenGroupIds.add(id);
+        const appIds = Array.isArray(g.appIds)
+          ? Array.from(
+              new Set(
+                g.appIds.filter(
+                  (appId): appId is string =>
+                    typeof appId === 'string' && VALID_APP_IDS.has(appId),
+                ),
+              ),
+            )
+          : [];
+        parsedGroups.push({id, name, appIds});
+      }
+      appGroups = parsedGroups;
+    }
+
     const wallpaper =
       typeof obj.wallpaper === 'string' && VALID_WALLPAPERS.has(obj.wallpaper as WallpaperId)
         ? (obj.wallpaper as WallpaperId)
         : DEFAULT_LAUNCHER_CONFIG.wallpaper;
+
+    const customLockScreenPhoto =
+      typeof obj.customLockScreenPhoto === 'string' &&
+      /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(
+        obj.customLockScreenPhoto,
+      ) &&
+      obj.customLockScreenPhoto.length <= 1_800_000
+        ? obj.customLockScreenPhoto
+        : '';
+
+    const lockScreenWallpaper =
+      typeof obj.lockScreenWallpaper === 'string' &&
+      VALID_LOCK_WALLPAPERS.has(obj.lockScreenWallpaper as LockScreenWallpaperId) &&
+      (obj.lockScreenWallpaper !== 'custom_photo' || customLockScreenPhoto.length > 0)
+        ? (obj.lockScreenWallpaper as LockScreenWallpaperId)
+        : DEFAULT_LAUNCHER_CONFIG.lockScreenWallpaper;
 
     const layoutMode =
       typeof obj.layoutMode === 'string' &&
@@ -88,6 +150,19 @@ function loadInitialConfig(): LauncherConfig {
       enabled: widgetEnabledMap.has(w.id) ? Boolean(widgetEnabledMap.get(w.id)) : w.enabled,
     }));
 
+    const settingsLockSalt =
+      typeof obj.settingsLockSalt === 'string' &&
+      /^[a-f0-9]{16,64}$/.test(obj.settingsLockSalt)
+        ? obj.settingsLockSalt
+        : '';
+
+    const settingsLockHash =
+      settingsLockSalt &&
+      typeof obj.settingsLockHash === 'string' &&
+      /^[a-f0-9]{16,128}$/.test(obj.settingsLockHash)
+        ? obj.settingsLockHash
+        : '';
+
     return {
       launcherName:
         typeof obj.launcherName === 'string'
@@ -100,6 +175,7 @@ function loadInitialConfig(): LauncherConfig {
       layoutMode,
       staticAppIds,
       hiddenAppIds,
+      appGroups,
       excludeStaticFromScrollGrid:
         typeof obj.excludeStaticFromScrollGrid === 'boolean'
           ? obj.excludeStaticFromScrollGrid
@@ -108,12 +184,16 @@ function loadInitialConfig(): LauncherConfig {
         typeof obj.showAppLabels === 'boolean'
           ? obj.showAppLabels
           : DEFAULT_LAUNCHER_CONFIG.showAppLabels,
+      grayscaleMode:
+        typeof obj.grayscaleMode === 'boolean'
+          ? obj.grayscaleMode
+          : DEFAULT_LAUNCHER_CONFIG.grayscaleMode,
       wallpaper,
+      lockScreenWallpaper,
+      customLockScreenPhoto,
       widgets,
-      quickNote:
-        typeof obj.quickNote === 'string'
-          ? obj.quickNote.slice(0, 2000)
-          : DEFAULT_LAUNCHER_CONFIG.quickNote,
+      settingsLockSalt: settingsLockHash ? settingsLockSalt : '',
+      settingsLockHash,
     };
   } catch {
     return DEFAULT_LAUNCHER_CONFIG;
