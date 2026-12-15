@@ -115,6 +115,8 @@ export function generateAndroidProjectFiles(
       description: 'Setup, cloud APK build, security notes, and Android Studio guide',
       content: `# ${appName}
 
+> **Vibe-Coded Project Notice:** This Android launcher was **vibe coded** through conversational AI prototyping to help people spend less time on their phones. Expect direct, practical Kotlin + Jetpack Compose code built for simplicity and personal use.
+
 A minimalist, offline-first single-screen Android launcher built with Kotlin and Jetpack Compose.
 
 ## Features Implemented
@@ -122,20 +124,21 @@ A minimalist, offline-first single-screen Android launcher built with Kotlin and
 - **Two Home Screen Modes**:
   - **Icon Grid (6×4)**: 6 static apps pinned in the left column, with 3 scrollable columns (6 rows visible) on the right and optional App Groups.
   - **Names Only (No Icons)**: Minimalist text-only mode with remaining app names scrolling A–Z above and the 6 static app names pinned at the bottom.
-- **Hidden Apps + Password Lock**: All installed apps are visible by default. Adding an app to **Hidden Apps** hides it across scrollable apps, groups, and static 6 slots, and can be locked behind a salted SHA-256 password.
-- **Greyscale & Solid Pastel Home + Photos Lock Screen**: Solid pastel colors on Home, monochrome Greyscale toggle, and device Photos picker exclusively for the Lock Screen.
+- **2-Second Mindful Open Delay (On by Default)**: Tapping any app pauses for 2 seconds with a **Cancel** option before launching to curb impulse opens (toggleable in Settings).
+- **Long-Press App Menu**: Press and hold any app for quick **App Info**, **Uninstall**, or **Hide App** actions.
+- **Hidden Apps (Add Anytime · Password + Confirm to Remove)**: Tap any app to hide it anytime. Optionally set a **4–128 character password** (salted SHA-256) so removing an app from Hidden Apps requires your password and confirmation.
+- **Greyscale & Solid Pastel Home + Photos Lock Screen**: Solid pastel colors on Home, monochrome Greyscale toggle, zero notification badges, and device Photos picker exclusively for the Lock Screen.
 - **Offline & Private by Design**: Requests zero internet, location, or contacts permissions and sets \`android:allowBackup="false"\`.
 
-## Option A: Build an Installable APK Without Installing Android Studio
-This project includes a GitHub Actions workflow (\`.github/workflows/build-apk.yml\`).
-1. Create a free GitHub repository and upload all files from this folder.
-2. Open the **Actions** tab in your GitHub repository and run **Build Debug APK** (or push to \`main\`).
-3. Download the \`app-debug-apk\` artifact and transfer \`app-debug.apk\` to your Android phone to install.
+## Option A: Open in Android Studio & Build an APK
+1. Open Android Studio and choose **Open** on this extracted folder (containing \`settings.gradle.kts\` and \`app/\`).
+2. Let Gradle sync finish (install Android SDK 35 if prompted).
+3. Click **Build → Build App Bundle(s) / APK(s) → Build APK(s)** (or plug in your phone with USB debugging enabled and press **Run**).
 
-## Option B: Open Later in Android Studio
-1. Install Android Studio (Ladybug or newer).
-2. Choose **File → Open** and select this folder.
-3. Let Gradle sync, then click **Run** to deploy to your phone via USB debugging.
+## Option B: Build an Installable APK via GitHub Actions (No Android Studio Needed)
+1. Upload all files from this folder to a GitHub repository.
+2. Open the **Actions** tab and run **Build Debug APK** (or push to \`main\`).
+3. Download the \`app-debug-apk\` artifact and install \`app-debug.apk\` on your Android phone.
 `,
     },
     {
@@ -2849,10 +2852,10 @@ fun SettingsScreen(
                             OutlinedTextField(
                                 value = newPwdInput,
                                 onValueChange = {
-                                    newPwdInput = it
+                                    newPwdInput = it.take(128)
                                     passwordError = ""
                                 },
-                                label = { Text("Password (4+ chars)") },
+                                label = { Text("Password (min 4, up to 128 chars)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -2884,10 +2887,10 @@ fun SettingsScreen(
                             OutlinedTextField(
                                 value = newPwdInput,
                                 onValueChange = {
-                                    newPwdInput = it
+                                    newPwdInput = it.take(128)
                                     passwordError = ""
                                 },
-                                label = { Text("New password (4+ chars)") },
+                                label = { Text("New password (min 4, up to 128 chars)") },
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()

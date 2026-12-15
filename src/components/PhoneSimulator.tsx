@@ -2041,9 +2041,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         </p>
                         <input
                           type="password"
+                          maxLength={128}
                           value={phoneNewPwd}
                           onChange={(e) => setPhoneNewPwd(e.target.value)}
-                          placeholder="Password (4+ chars)..."
+                          placeholder="Password (4–128 chars)..."
                           className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
                         />
                         <input
@@ -2067,9 +2068,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                         />
                         <input
                           type="password"
+                          maxLength={128}
                           value={phoneNewPwd}
                           onChange={(e) => setPhoneNewPwd(e.target.value)}
-                          placeholder="New password (4+ chars)..."
+                          placeholder="New password (4–128 chars)..."
                           className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
                         />
                         <input

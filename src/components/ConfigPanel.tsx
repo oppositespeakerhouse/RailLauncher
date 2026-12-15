@@ -1236,9 +1236,10 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
                 <input
                   type="password"
                   autoFocus
+                  maxLength={128}
                   value={modalNewPwd}
                   onChange={(e) => setModalNewPwd(e.target.value)}
-                  placeholder="Enter password (4+ characters)..."
+                  placeholder="Password (min 4, up to 128 chars)..."
                   className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
                 />
                 <input
@@ -1263,9 +1264,10 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
                 />
                 <input
                   type="password"
+                  maxLength={128}
                   value={modalNewPwd}
                   onChange={(e) => setModalNewPwd(e.target.value)}
-                  placeholder="New password (4+ characters)..."
+                  placeholder="New password (min 4, up to 128 chars)..."
                   className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
                 />
                 <input
