@@ -338,6 +338,8 @@ dependencies {
 
     <!-- Normal permission used only when the user picks an image for the Lock Screen -->
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <!-- Allows launching Android's system uninstall prompt from the app long-press menu -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
     <!-- Required on Android 11+ to query installed launchable apps locally (no network permissions requested) -->
     <queries>
@@ -456,6 +458,7 @@ data class LauncherPrefsState(
     val showLabels: Boolean,
     val excludeStaticFromScrollGrid: Boolean,
     val grayscaleMode: Boolean,
+    val mindfulLaunchDelay: Boolean,
     val wallpaperId: String,
     val hasHiddenPassword: Boolean,
     val widgetIds: List<Int>
@@ -474,6 +477,7 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_SHOW_LABELS = booleanPreferencesKey("show_labels")
         private val KEY_EXCLUDE_STATIC = booleanPreferencesKey("exclude_static_from_scroll")
         private val KEY_GRAYSCALE_MODE = booleanPreferencesKey("grayscale_mode")
+        private val KEY_MINDFUL_DELAY = booleanPreferencesKey("mindful_launch_delay")
         private val KEY_WALLPAPER_ID = stringPreferencesKey("wallpaper_id")
         private val KEY_HIDDEN_LOCK_SALT = stringPreferencesKey("hidden_lock_salt")
         private val KEY_HIDDEN_LOCK_HASH = stringPreferencesKey("hidden_lock_hash")
@@ -485,6 +489,7 @@ class LauncherPreferences(private val context: Context) {
 
         const val DEFAULT_WALLPAPER_ID = "${escapeKotlinString(validWallpaperId)}"
         const val DEFAULT_GRAYSCALE_MODE = ${config.grayscaleMode}
+        const val DEFAULT_MINDFUL_DELAY = ${config.mindfulLaunchDelayEnabled}
         private const val DEFAULT_HIDDEN_LOCK_SALT = "${defaultLockSaltKotlin}"
         private const val DEFAULT_HIDDEN_LOCK_HASH = "${defaultLockHashKotlin}"
 
@@ -574,6 +579,7 @@ class LauncherPreferences(private val context: Context) {
             showLabels = prefs[KEY_SHOW_LABELS] ?: ${config.showAppLabels},
             excludeStaticFromScrollGrid = prefs[KEY_EXCLUDE_STATIC] ?: ${config.excludeStaticFromScrollGrid},
             grayscaleMode = prefs[KEY_GRAYSCALE_MODE] ?: DEFAULT_GRAYSCALE_MODE,
+            mindfulLaunchDelay = prefs[KEY_MINDFUL_DELAY] ?: DEFAULT_MINDFUL_DELAY,
             wallpaperId = resolvedWallpaperId,
             hasHiddenPassword = lockSalt.isNotBlank() && lockHash.isNotBlank(),
             widgetIds = widgetIds
@@ -682,6 +688,12 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setMindfulLaunchDelay(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_MINDFUL_DELAY] = enabled
+        }
+    }
+
     suspend fun setWallpaperId(id: String) {
         val safeId = findWallpaper(id).id
         context.dataStore.edit { prefs ->
@@ -770,6 +782,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.ui.graphics.asImageBitmap
 import ${pkg}.model.AppInfo
 import kotlinx.coroutines.Dispatchers
@@ -823,6 +837,24 @@ class AppRepository(private val context: Context) {
         }
     }
 
+    fun openAppInfo(packageName: String) {
+        if (packageName.isBlank()) return
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
+    fun uninstallApp(packageName: String) {
+        if (packageName.isBlank() || packageName == context.packageName) return
+        val intent = Intent(Intent.ACTION_DELETE).apply {
+            data = Uri.fromParts("package", packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -873,6 +905,7 @@ data class LauncherUiState(
     val showLabels: Boolean = true,
     val excludeStaticFromScrollGrid: Boolean = true,
     val grayscaleMode: Boolean = LauncherPreferences.DEFAULT_GRAYSCALE_MODE,
+    val mindfulLaunchDelay: Boolean = LauncherPreferences.DEFAULT_MINDFUL_DELAY,
     val wallpaperOption: PastelWallpaperOption = LauncherPreferences.findWallpaper(LauncherPreferences.DEFAULT_WALLPAPER_ID),
     val hasHiddenPassword: Boolean = false,
     val widgetIds: List<Int> = emptyList(),
@@ -935,6 +968,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             showLabels = prefs.showLabels,
             excludeStaticFromScrollGrid = prefs.excludeStaticFromScrollGrid,
             grayscaleMode = prefs.grayscaleMode,
+            mindfulLaunchDelay = prefs.mindfulLaunchDelay,
             wallpaperOption = LauncherPreferences.findWallpaper(prefs.wallpaperId),
             hasHiddenPassword = prefs.hasHiddenPassword,
             widgetIds = prefs.widgetIds,
@@ -958,6 +992,14 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     fun launchApp(packageName: String) {
         repository.launchApp(packageName)
+    }
+
+    fun openAppInfo(packageName: String) {
+        repository.openAppInfo(packageName)
+    }
+
+    fun uninstallApp(packageName: String) {
+        repository.uninstallApp(packageName)
     }
 
     fun setLayoutMode(mode: String) {
@@ -1036,6 +1078,12 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun setGrayscaleMode(enabled: Boolean) {
         viewModelScope.launch {
             preferences.setGrayscaleMode(enabled)
+        }
+    }
+
+    fun setMindfulLaunchDelay(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setMindfulLaunchDelay(enabled)
         }
     }
 
@@ -1172,6 +1220,7 @@ fun LauncherRoot(
                 onSetShowLabels = viewModel::setShowLabels,
                 onSetExcludeStatic = viewModel::setExcludeStaticFromScrollGrid,
                 onSetGrayscaleMode = viewModel::setGrayscaleMode,
+                onSetMindfulDelay = viewModel::setMindfulLaunchDelay,
                 onSelectWallpaper = viewModel::setWallpaperId,
                 onPickLockScreenImage = onRequestPickLockScreenImage
             )
@@ -1196,6 +1245,9 @@ fun LauncherRoot(
                     1 -> HomeScreen(
                         uiState = uiState,
                         onLaunchApp = viewModel::launchApp,
+                        onOpenAppInfo = viewModel::openAppInfo,
+                        onUninstallApp = viewModel::uninstallApp,
+                        onHideApp = viewModel::toggleHiddenApp,
                         onOpenSettings = { showSettings = true }
                     )
                 }
@@ -1241,15 +1293,25 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -1266,9 +1328,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import ${pkg}.data.LauncherPreferences
 import ${pkg}.model.AppInfo
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.ceil
 
 private sealed interface GridCellItem {
     data class GroupItem(val group: AppGroupUi) : GridCellItem
@@ -1280,11 +1344,39 @@ private sealed interface GridCellItem {
 fun HomeScreen(
     uiState: LauncherUiState,
     onLaunchApp: (String) -> Unit,
+    onOpenAppInfo: (String) -> Unit,
+    onUninstallApp: (String) -> Unit,
+    onHideApp: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val dateLabel = SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date())
     val isLight = uiState.wallpaperOption.isLight
     val contentColor = if (isLight) Color(0xFF0F172A) else Color.White
+
+    var pendingLaunchApp by remember { mutableStateOf<AppInfo?>(null) }
+    var remainingMs by remember { mutableIntStateOf(2000) }
+    var menuApp by remember { mutableStateOf<AppInfo?>(null) }
+
+    LaunchedEffect(pendingLaunchApp?.packageName) {
+        val target = pendingLaunchApp ?: return@LaunchedEffect
+        var left = 2000
+        remainingMs = left
+        while (left > 0) {
+            delay(50L)
+            left = (left - 50).coerceAtLeast(0)
+            remainingMs = left
+        }
+        pendingLaunchApp = null
+        onLaunchApp(target.packageName)
+    }
+
+    val requestLaunch: (AppInfo) -> Unit = { app ->
+        if (uiState.mindfulLaunchDelay) {
+            pendingLaunchApp = app
+        } else {
+            onLaunchApp(app.packageName)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1329,7 +1421,8 @@ fun HomeScreen(
             TextOnlyHomeLayout(
                 uiState = uiState,
                 isLight = isLight,
-                onLaunchApp = onLaunchApp,
+                onAppClick = requestLaunch,
+                onAppLongClick = { menuApp = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
@@ -1338,7 +1431,8 @@ fun HomeScreen(
             IconGridHomeLayout(
                 uiState = uiState,
                 isLight = isLight,
-                onLaunchApp = onLaunchApp,
+                onAppClick = requestLaunch,
+                onAppLongClick = { menuApp = it },
                 onOpenSettings = onOpenSettings,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1346,13 +1440,161 @@ fun HomeScreen(
             )
         }
     }
+
+    val delayedApp = pendingLaunchApp
+    if (delayedApp != null) {
+        val secondsLeft = ceil(remainingMs / 1000.0).toInt().coerceAtLeast(1)
+        val progress = ((2000 - remainingMs) / 2000f).coerceIn(0f, 1f)
+        Dialog(onDismissRequest = { pendingLaunchApp = null }) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (delayedApp.icon != null) {
+                        Image(
+                            bitmap = delayedApp.icon,
+                            contentDescription = delayedApp.label,
+                            modifier = Modifier.size(52.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Opening \${delayedApp.label}",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Take a breath · \${secondsLeft}s",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    OutlinedButton(
+                        onClick = { pendingLaunchApp = null },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        }
+    }
+
+    val selectedMenuApp = menuApp
+    if (selectedMenuApp != null) {
+        AlertDialog(
+            onDismissRequest = { menuApp = null },
+            title = {
+                Column {
+                    Text(
+                        text = selectedMenuApp.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = selectedMenuApp.packageName,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                val pkgName = selectedMenuApp.packageName
+                                menuApp = null
+                                onOpenAppInfo(pkgName)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(Icons.Outlined.Info, contentDescription = null)
+                        Text("App Info", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                val pkgName = selectedMenuApp.packageName
+                                menuApp = null
+                                onUninstallApp(pkgName)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = Color(0xFFDC2626)
+                        )
+                        Text(
+                            "Uninstall",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFDC2626)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                val pkgName = selectedMenuApp.packageName
+                                menuApp = null
+                                onHideApp(pkgName)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(Icons.Outlined.VisibilityOff, contentDescription = null)
+                        Text("Hide App", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { menuApp = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun IconGridHomeLayout(
     uiState: LauncherUiState,
     isLight: Boolean,
-    onLaunchApp: (String) -> Unit,
+    onAppClick: (AppInfo) -> Unit,
+    onAppLongClick: (AppInfo) -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1386,8 +1628,8 @@ private fun IconGridHomeLayout(
                                 app = app,
                                 showLabel = uiState.showLabels,
                                 textColor = textColor,
-                                onClick = { onLaunchApp(app.packageName) },
-                                onLongClick = onOpenSettings
+                                onClick = { onAppClick(app) },
+                                onLongClick = { onAppLongClick(app) }
                             )
                         }
                     }
@@ -1436,8 +1678,8 @@ private fun IconGridHomeLayout(
                                 app = item.app,
                                 showLabel = uiState.showLabels,
                                 textColor = textColor,
-                                onClick = { onLaunchApp(item.app.packageName) },
-                                onLongClick = onOpenSettings
+                                onClick = { onAppClick(item.app) },
+                                onLongClick = { onAppLongClick(item.app) }
                             )
                         }
                     }
@@ -1504,9 +1746,12 @@ private fun IconGridHomeLayout(
                                     textColor = Color.White,
                                     onClick = {
                                         openGroupId = null
-                                        onLaunchApp(app.packageName)
+                                        onAppClick(app)
                                     },
-                                    onLongClick = onOpenSettings
+                                    onLongClick = {
+                                        openGroupId = null
+                                        onAppLongClick(app)
+                                    }
                                 )
                             }
                         }
@@ -1611,11 +1856,13 @@ private fun LauncherGroupTile(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TextOnlyHomeLayout(
     uiState: LauncherUiState,
     isLight: Boolean,
-    onLaunchApp: (String) -> Unit,
+    onAppClick: (AppInfo) -> Unit,
+    onAppLongClick: (AppInfo) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val textColor = if (isLight) Color(0xFF0F172A) else Color.White
@@ -1637,7 +1884,10 @@ private fun TextOnlyHomeLayout(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable { onLaunchApp(app.packageName) }
+                        .combinedClickable(
+                            onClick = { onAppClick(app) },
+                            onLongClick = { onAppLongClick(app) }
+                        )
                         .padding(horizontal = 8.dp, vertical = 10.dp)
                 ) {
                     Text(
@@ -1667,9 +1917,11 @@ private fun TextOnlyHomeLayout(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = app != null) {
-                            if (app != null) onLaunchApp(app.packageName)
-                        }
+                        .combinedClickable(
+                            enabled = app != null,
+                            onClick = { if (app != null) onAppClick(app) },
+                            onLongClick = { if (app != null) onAppLongClick(app) }
+                        )
                         .padding(horizontal = 8.dp, vertical = 8.dp)
                 ) {
                     Text(
@@ -2078,6 +2330,7 @@ fun SettingsScreen(
     onSetShowLabels: (Boolean) -> Unit,
     onSetExcludeStatic: (Boolean) -> Unit,
     onSetGrayscaleMode: (Boolean) -> Unit,
+    onSetMindfulDelay: (Boolean) -> Unit,
     onSelectWallpaper: (String) -> Unit,
     onPickLockScreenImage: () -> Unit
 ) {
@@ -2296,6 +2549,14 @@ fun SettingsScreen(
 
             item {
                 Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("2-second delay before opening apps")
+                    Switch(checked = uiState.mindfulLaunchDelay, onCheckedChange = onSetMindfulDelay)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

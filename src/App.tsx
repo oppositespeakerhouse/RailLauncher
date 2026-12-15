@@ -188,6 +188,10 @@ function loadInitialConfig(): LauncherConfig {
         typeof obj.grayscaleMode === 'boolean'
           ? obj.grayscaleMode
           : DEFAULT_LAUNCHER_CONFIG.grayscaleMode,
+      mindfulLaunchDelayEnabled:
+        typeof obj.mindfulLaunchDelayEnabled === 'boolean'
+          ? obj.mindfulLaunchDelayEnabled
+          : DEFAULT_LAUNCHER_CONFIG.mindfulLaunchDelayEnabled,
       wallpaper,
       lockScreenWallpaper,
       customLockScreenPhoto,

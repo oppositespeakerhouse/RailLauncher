@@ -63,6 +63,7 @@ export interface LauncherConfig {
   excludeStaticFromScrollGrid: boolean;
   showAppLabels: boolean;
   grayscaleMode: boolean;
+  mindfulLaunchDelayEnabled: boolean;
   wallpaper: WallpaperId;
   lockScreenWallpaper: LockScreenWallpaperId;
   customLockScreenPhoto: string;

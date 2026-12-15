@@ -16,6 +16,7 @@ import {
   EyeOff,
   FolderPlus,
   ImagePlus,
+  Info,
   Lock,
   Pause,
   Play,
@@ -78,6 +79,13 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   const [newGroupName, setNewGroupName] = useState('');
   const [hiddenSearch, setHiddenSearch] = useState('');
   const [launchedApp, setLaunchedApp] = useState<AndroidApp | null>(null);
+  const [pendingLaunchApp, setPendingLaunchApp] = useState<AndroidApp | null>(null);
+  const [remainingMs, setRemainingMs] = useState(2000);
+  const [actionMenuApp, setActionMenuApp] = useState<AndroidApp | null>(null);
+  const [appInfoApp, setAppInfoApp] = useState<AndroidApp | null>(null);
+  const [uninstallConfirmApp, setUninstallConfirmApp] = useState<AndroidApp | null>(null);
+  const [uninstalledSimIds, setUninstalledSimIds] = useState<Set<string>>(() => new Set());
+  const [uninstallNotice, setUninstallNotice] = useState('');
   const [widgetPickerOpen, setWidgetPickerOpen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [trackIndex, setTrackIndex] = useState(0);
@@ -111,6 +119,30 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       closePhonePasswordModal();
     }
   }, [settingsOpen]);
+
+  useEffect(() => {
+    if (!pendingLaunchApp) return;
+    const startedAt = Date.now();
+    const duration = 2000;
+    const timer = window.setInterval(() => {
+      const elapsed = Date.now() - startedAt;
+      const left = Math.max(0, duration - elapsed);
+      setRemainingMs(left);
+      if (left <= 0) {
+        window.clearInterval(timer);
+        const target = pendingLaunchApp;
+        setPendingLaunchApp(null);
+        setLaunchedApp(target);
+      }
+    }, 40);
+    return () => window.clearInterval(timer);
+  }, [pendingLaunchApp]);
+
+  useEffect(() => {
+    if (!uninstallNotice) return;
+    const t = window.setTimeout(() => setUninstallNotice(''), 2600);
+    return () => window.clearTimeout(t);
+  }, [uninstallNotice]);
 
   const handlePhonePasswordModalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,23 +314,29 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       ? lockPreset.isLight
       : wallpaper.isLight;
 
-  const appById = useMemo(() => new Map(apps.map((a) => [a.id, a])), [apps]);
+  const activeApps = useMemo(
+    () => apps.filter((a) => !uninstalledSimIds.has(a.id)),
+    [apps, uninstalledSimIds],
+  );
+  const appById = useMemo(() => new Map(activeApps.map((a) => [a.id, a])), [activeApps]);
   const hiddenSet = useMemo(() => new Set(config.hiddenAppIds), [config.hiddenAppIds]);
 
   // Hidden apps are NEVER shown in static apps or scroll apps
   const staticApps = useMemo(() => {
-    const visibleStaticIds = config.staticAppIds.filter((id) => !hiddenSet.has(id));
+    const visibleStaticIds = config.staticAppIds.filter(
+      (id) => !hiddenSet.has(id) && !uninstalledSimIds.has(id),
+    );
     return Array.from({length: 6}, (_, idx) => {
       const id = visibleStaticIds[idx];
       return id ? appById.get(id) ?? null : null;
     });
-  }, [config.staticAppIds, hiddenSet, appById]);
+  }, [config.staticAppIds, hiddenSet, uninstalledSimIds, appById]);
 
   const scrollableApps = useMemo(() => {
     const visibleStaticSet = new Set(
       config.staticAppIds.filter((id) => !hiddenSet.has(id)).slice(0, 6),
     );
-    return apps
+    return activeApps
       .filter((app) => {
         if (hiddenSet.has(app.id)) return false;
         if (config.excludeStaticFromScrollGrid && visibleStaticSet.has(app.id)) {
@@ -307,14 +345,14 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'}));
-  }, [apps, hiddenSet, config.staticAppIds, config.excludeStaticFromScrollGrid]);
+  }, [activeApps, hiddenSet, config.staticAppIds, config.excludeStaticFromScrollGrid]);
 
   const nonHiddenApps = useMemo(
     () =>
-      apps
+      activeApps
         .filter((app) => !hiddenSet.has(app.id))
         .sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: 'base'})),
-    [apps, hiddenSet],
+    [activeApps, hiddenSet],
   );
 
   // Icon-mode App Groups: exclude hidden apps (and optionally static 6 apps) from folder tiles
@@ -366,7 +404,19 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
   );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (settingsOpen || launchedApp || openGroupId || lockScreenOpen || widgetPickerOpen) return;
+    if (
+      settingsOpen ||
+      launchedApp ||
+      pendingLaunchApp ||
+      actionMenuApp ||
+      appInfoApp ||
+      uninstallConfirmApp ||
+      openGroupId ||
+      lockScreenOpen ||
+      widgetPickerOpen
+    ) {
+      return;
+    }
     const target = e.target as HTMLElement;
     if (target.closest('textarea, input, button')) return;
     dragStartRef.current = {
@@ -435,6 +485,68 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
       longPressTimerRef.current = null;
     }
   };
+
+  const appLongPressTimerRef = useRef<number | null>(null);
+  const appLongPressStartRef = useRef<{x: number; y: number} | null>(null);
+  const didAppLongPressRef = useRef(false);
+
+  const cancelAppLongPress = () => {
+    if (appLongPressTimerRef.current !== null) {
+      window.clearTimeout(appLongPressTimerRef.current);
+      appLongPressTimerRef.current = null;
+    }
+    appLongPressStartRef.current = null;
+  };
+
+  const requestLaunchApp = (app: AndroidApp) => {
+    if (didAppLongPressRef.current) {
+      didAppLongPressRef.current = false;
+      return;
+    }
+    setOpenGroupId(null);
+    setActionMenuApp(null);
+    if (!config.mindfulLaunchDelayEnabled) {
+      setLaunchedApp(app);
+      return;
+    }
+    setRemainingMs(2000);
+    setPendingLaunchApp(app);
+  };
+
+  const getAppPressProps = (app: AndroidApp) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      didAppLongPressRef.current = false;
+      cancelAppLongPress();
+      appLongPressStartRef.current = {x: e.clientX, y: e.clientY};
+      appLongPressTimerRef.current = window.setTimeout(() => {
+        didAppLongPressRef.current = true;
+        setOpenGroupId(null);
+        setActionMenuApp(app);
+      }, 480);
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      const start = appLongPressStartRef.current;
+      if (!start) return;
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8) {
+        cancelAppLongPress();
+      }
+    },
+    onPointerUp: () => {
+      cancelAppLongPress();
+    },
+    onPointerLeave: () => {
+      cancelAppLongPress();
+    },
+    onPointerCancel: () => {
+      cancelAppLongPress();
+    },
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      cancelAppLongPress();
+      setOpenGroupId(null);
+      setActionMenuApp(app);
+    },
+  });
 
   const moveStaticSlot = (fromIdx: number, toIdx: number) => {
     if (toIdx < 0 || toIdx > 5 || fromIdx === toIdx) return;
@@ -556,13 +668,13 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
 
   const filteredSettingsApps = useMemo(() => {
     const q = hiddenSearch.trim().toLowerCase();
-    if (!q) return apps;
-    return apps.filter(
+    if (!q) return activeApps;
+    return activeApps.filter(
       (a) =>
         a.name.toLowerCase().includes(q) ||
         a.packageName.toLowerCase().includes(q),
     );
-  }, [apps, hiddenSearch]);
+  }, [activeApps, hiddenSearch]);
 
   const now = new Date();
   const timeText = now.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false});
@@ -590,6 +702,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
             onClick={() => {
               setSettingsOpen(false);
               setLaunchedApp(null);
+              setPendingLaunchApp(null);
+              setActionMenuApp(null);
+              setAppInfoApp(null);
+              setUninstallConfirmApp(null);
               setOpenGroupId(null);
               setLockScreenOpen(true);
             }}
@@ -607,6 +723,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               setLockScreenOpen(false);
               setSettingsOpen(false);
               setLaunchedApp(null);
+              setPendingLaunchApp(null);
+              setActionMenuApp(null);
+              setAppInfoApp(null);
+              setUninstallConfirmApp(null);
               setOpenGroupId(null);
               setActivePage('widgets');
             }}
@@ -624,6 +744,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               setLockScreenOpen(false);
               setSettingsOpen(false);
               setLaunchedApp(null);
+              setPendingLaunchApp(null);
+              setActionMenuApp(null);
+              setAppInfoApp(null);
+              setUninstallConfirmApp(null);
               setOpenGroupId(null);
               setActivePage('home');
             }}
@@ -642,6 +766,10 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
           onClick={() => {
             setLockScreenOpen(false);
             setLaunchedApp(null);
+            setPendingLaunchApp(null);
+            setActionMenuApp(null);
+            setAppInfoApp(null);
+            setUninstallConfirmApp(null);
             setOpenGroupId(null);
             setSettingsOpen((prev) => !prev);
           }}
@@ -730,7 +858,7 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
           {/* Android Status Bar */}
           <div
             className={`relative z-30 flex items-center justify-between px-6 pt-3 pb-1.5 text-[11px] font-medium tabular-nums ${
-              settingsOpen || launchedApp
+              settingsOpen || launchedApp || appInfoApp
                 ? 'text-slate-900'
                 : lockScreenOpen
                   ? isLightLock
@@ -997,7 +1125,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                           {app ? (
                             <button
                               type="button"
-                              onClick={() => setLaunchedApp(app)}
+                              onClick={() => requestLaunchApp(app)}
+                              {...getAppPressProps(app)}
                               className={`w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl ${homeHoverTone} active:scale-95 transition-all px-0.5`}
                             >
                               <AppIconGlyph
@@ -1074,7 +1203,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                           <button
                             key={app.id}
                             type="button"
-                            onClick={() => setLaunchedApp(app)}
+                            onClick={() => requestLaunchApp(app)}
+                            {...getAppPressProps(app)}
                             className={`w-full h-full flex flex-col items-center justify-center gap-1 rounded-xl ${homeHoverTone} active:scale-95 transition-all px-0.5`}
                           >
                             <AppIconGlyph
@@ -1111,7 +1241,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                           <button
                             key={app.id}
                             type="button"
-                            onClick={() => setLaunchedApp(app)}
+                            onClick={() => requestLaunchApp(app)}
+                            {...getAppPressProps(app)}
                             className={`w-full min-h-[38px] flex items-center justify-between px-2.5 py-1.5 text-left rounded-lg ${homeHoverTone} active:scale-[0.99] transition-all ${textTone}`}
                           >
                             <span className="text-[15px] font-medium tracking-tight truncate">
@@ -1140,7 +1271,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                             <button
                               key={`text-static-${slotIdx}`}
                               type="button"
-                              onClick={() => setLaunchedApp(app)}
+                              onClick={() => requestLaunchApp(app)}
+                              {...getAppPressProps(app)}
                               className={`w-full min-h-[38px] flex items-center justify-between px-2.5 py-1.5 text-left rounded-lg hover:bg-white/10 active:scale-[0.99] transition-all ${textTone}`}
                             >
                               <span className="text-[15px] font-medium tracking-tight truncate">
@@ -1204,12 +1336,16 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
               aria-label="Home gesture bar"
               onClick={() => {
                 setLaunchedApp(null);
+                setPendingLaunchApp(null);
+                setActionMenuApp(null);
+                setAppInfoApp(null);
+                setUninstallConfirmApp(null);
                 setOpenGroupId(null);
                 setSettingsOpen(false);
                 setActivePage('home');
               }}
               className={`w-24 h-1 rounded-full transition-colors ${
-                settingsOpen || launchedApp
+                settingsOpen || launchedApp || appInfoApp
                   ? 'bg-slate-400'
                   : isLightWallpaper && activePage === 'home'
                     ? 'bg-slate-900/60'
@@ -1252,10 +1388,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                     <button
                       key={app.id}
                       type="button"
-                      onClick={() => {
-                        setOpenGroupId(null);
-                        setLaunchedApp(app);
-                      }}
+                      onClick={() => requestLaunchApp(app)}
+                      {...getAppPressProps(app)}
                       className="flex flex-col items-center justify-center gap-1.5 py-1.5 rounded-xl hover:bg-white/10 active:scale-95 transition-all"
                     >
                       <AppIconGlyph
@@ -1661,6 +1795,22 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
                     </div>
 
                     <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
+                      <label className="flex items-center justify-between px-3 py-2.5 cursor-pointer">
+                        <span className="text-xs font-medium text-slate-800 pr-2">
+                          2-second delay before opening apps
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={config.mindfulLaunchDelayEnabled}
+                          onChange={(e) =>
+                            onChangeConfig((prev) => ({
+                              ...prev,
+                              mindfulLaunchDelayEnabled: e.target.checked,
+                            }))
+                          }
+                          className="accent-blue-600 w-4 h-4 shrink-0"
+                        />
+                      </label>
                       <label className="flex items-center justify-between px-3 py-2.5 cursor-pointer">
                         <span className="text-xs font-medium text-slate-800 pr-2">
                           Greyscale mode (monochrome)
@@ -2109,6 +2259,245 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
             </div>
           )}
 
+          {/* 2-SECOND MINDFUL OPEN DELAY OVERLAY */}
+          {pendingLaunchApp && !settingsOpen && !launchedApp && (
+            <div className="absolute inset-0 z-40 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-5">
+              <div className="w-full max-w-[270px] rounded-3xl bg-white text-slate-900 p-5 shadow-2xl border border-slate-200 flex flex-col items-center text-center">
+                <AppIconGlyph
+                  iconKey={pendingLaunchApp.iconKey}
+                  accentColor={pendingLaunchApp.accentColor}
+                  surfaceColor={pendingLaunchApp.surfaceColor}
+                  size="lg"
+                />
+                <div className="text-sm font-semibold text-slate-900 mt-3.5">
+                  Opening {pendingLaunchApp.name}
+                </div>
+                <div className="text-xs text-slate-500 mt-1 tabular-nums">
+                  Take a breath · {Math.max(1, Math.ceil(remainingMs / 1000))}s
+                </div>
+                <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden mt-4">
+                  <div
+                    className="h-full bg-slate-900 transition-[width] duration-75"
+                    style={{width: `${Math.min(100, ((2000 - remainingMs) / 2000) * 100)}%`}}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingLaunchApp(null)}
+                  className="w-full mt-4 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* LONG-PRESS APP ACTION MENU (APP INFO / UNINSTALL / HIDE) */}
+          {actionMenuApp && !settingsOpen && !launchedApp && (
+            <div
+              className="absolute inset-0 z-40 bg-slate-950/55 backdrop-blur-xs flex items-end p-3"
+              onClick={() => setActionMenuApp(null)}
+            >
+              <div
+                className="w-full bg-white rounded-3xl p-4 shadow-2xl border border-slate-200 space-y-2"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center gap-2.5 pb-2 border-b border-slate-100">
+                  <AppIconGlyph
+                    iconKey={actionMenuApp.iconKey}
+                    accentColor={actionMenuApp.accentColor}
+                    surfaceColor={actionMenuApp.surfaceColor}
+                    size="sm"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 truncate">
+                      {actionMenuApp.name}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-500 truncate">
+                      {actionMenuApp.packageName}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAppInfoApp(actionMenuApp);
+                    setActionMenuApp(null);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-slate-100 text-xs font-medium text-slate-800 text-left transition-colors"
+                >
+                  <Info className="w-4 h-4 text-slate-600 shrink-0" />
+                  <span>App Info</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = actionMenuApp;
+                    setActionMenuApp(null);
+                    if (target.category === 'System') {
+                      setUninstallNotice(`${target.name} is a system app and cannot be uninstalled.`);
+                    } else {
+                      setUninstallConfirmApp(target);
+                    }
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-red-50 text-xs font-medium text-red-600 text-left transition-colors"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span>Uninstall</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    toggleHidden(actionMenuApp.id);
+                    setActionMenuApp(null);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl hover:bg-slate-100 text-xs font-medium text-slate-700 text-left transition-colors"
+                >
+                  <EyeOff className="w-4 h-4 text-slate-600 shrink-0" />
+                  <span>Hide App</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActionMenuApp(null)}
+                  className="w-full py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* SIMULATED ANDROID APP INFO SCREEN */}
+          {appInfoApp && (
+            <div className="absolute inset-0 top-8 z-30 bg-slate-50 text-slate-900 flex flex-col rounded-t-[28px]">
+              <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 bg-white rounded-t-[28px]">
+                <button
+                  type="button"
+                  onClick={() => setAppInfoApp(null)}
+                  className="w-8 h-8 rounded-full hover:bg-slate-100 flex items-center justify-center"
+                  aria-label="Back from App Info"
+                >
+                  <ArrowLeft className="w-4 h-4 text-slate-700" />
+                </button>
+                <span className="text-sm font-semibold">App info</span>
+              </div>
+
+              <div className="flex-1 p-5 space-y-5 overflow-y-auto">
+                <div className="flex flex-col items-center text-center pt-2">
+                  <AppIconGlyph
+                    iconKey={appInfoApp.iconKey}
+                    accentColor={appInfoApp.accentColor}
+                    surfaceColor={appInfoApp.surfaceColor}
+                    size="lg"
+                  />
+                  <h3 className="text-base font-semibold text-slate-900 mt-3">
+                    {appInfoApp.name}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {appInfoApp.category} · Installed
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = appInfoApp;
+                      setAppInfoApp(null);
+                      requestLaunchApp(target);
+                    }}
+                    className="py-2 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = appInfoApp;
+                      setAppInfoApp(null);
+                      if (target.category === 'System') {
+                        setUninstallNotice(`${target.name} is a system app and cannot be uninstalled.`);
+                      } else {
+                        setUninstallConfirmApp(target);
+                      }
+                    }}
+                    className="py-2 rounded-xl border border-red-200 bg-white text-red-600 text-xs font-medium hover:bg-red-50"
+                  >
+                    Uninstall
+                  </button>
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100 text-xs">
+                  <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Package ID</span>
+                    <span className="font-mono text-[11px] text-slate-800 truncate">
+                      {appInfoApp.packageName}
+                    </span>
+                  </div>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Notifications</span>
+                    <span className="text-slate-800">Badges off in launcher</span>
+                  </div>
+                  <div className="px-3.5 py-2.5 flex items-center justify-between">
+                    <span className="text-slate-500">Open delay</span>
+                    <span className="text-slate-800">
+                      {config.mindfulLaunchDelayEnabled ? '2 seconds' : 'Instant'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SIMULATED UNINSTALL CONFIRMATION */}
+          {uninstallConfirmApp && (
+            <div className="absolute inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-5">
+              <div className="w-full max-w-[270px] bg-white rounded-2xl p-4 shadow-2xl border border-slate-200 space-y-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  Uninstall {uninstallConfirmApp.name}?
+                </div>
+                <p className="text-xs text-slate-600">
+                  Do you want to uninstall this app? (On Android, this opens the system uninstall prompt.)
+                </p>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setUninstallConfirmApp(null)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = uninstallConfirmApp;
+                      setUninstalledSimIds((prev) => {
+                        const next = new Set(prev);
+                        next.add(target.id);
+                        return next;
+                      });
+                      setUninstallConfirmApp(null);
+                      setUninstallNotice(`Uninstalled ${target.name}`);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700"
+                  >
+                    Uninstall
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {uninstallNotice && (
+            <div className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded-full bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap shadow-lg">
+              {uninstallNotice}
+            </div>
+          )}
+
           {/* SIMULATED APP LAUNCH SPLASH */}
           {launchedApp && (
             <div className="absolute inset-0 top-8 z-30 bg-white text-slate-900 flex flex-col items-center justify-between p-6 rounded-t-[28px] animate-in fade-in duration-150">
@@ -2284,8 +2673,8 @@ export const PhoneSimulator: React.FC<PhoneSimulatorProps> = ({
         {lockScreenOpen
           ? 'Lock Screen preview: photos are allowed here only. Tap Unlock to return to your solid pastel Home Screen.'
           : config.layoutMode === 'text_only'
-            ? 'Names-only view: scroll app names above, tap your 6 static apps pinned at the bottom, or swipe right for Widgets.'
-            : 'Grid view: drag left-to-right for Widgets, or scroll the right 3 columns independently from the 6 static left apps.'}
+            ? 'Names-only view: tap an app (2s pause when enabled), long-press/right-click an app for App Info or Uninstall, or swipe right for Widgets.'
+            : 'Grid view: tap an app (2s pause when enabled), long-press/right-click an app for App Info or Uninstall, or swipe right for Widgets.'}
       </p>
     </div>
   );

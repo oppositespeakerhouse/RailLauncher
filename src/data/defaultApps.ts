@@ -392,6 +392,7 @@ export const DEFAULT_LAUNCHER_CONFIG: LauncherConfig = {
   excludeStaticFromScrollGrid: true,
   showAppLabels: true,
   grayscaleMode: false,
+  mindfulLaunchDelayEnabled: true,
   wallpaper: 'pastel_sage',
   lockScreenWallpaper: 'alpine_slate',
   customLockScreenPhoto: '',

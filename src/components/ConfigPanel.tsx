@@ -509,6 +509,21 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
             <span>Greyscale mode (monochrome)</span>
           </label>
 
+          <label className="inline-flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.mindfulLaunchDelayEnabled}
+              onChange={(e) =>
+                onChangeConfig((prev) => ({
+                  ...prev,
+                  mindfulLaunchDelayEnabled: e.target.checked,
+                }))
+              }
+              className="w-4 h-4 accent-blue-600 rounded"
+            />
+            <span>2-second open delay before apps launch</span>
+          </label>
+
           {config.layoutMode === 'grid_icons' && (
             <label className="inline-flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
               <input
