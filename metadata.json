@@ -1,0 +1,6 @@
+{
+  "name": "RailLauncher Studio",
+  "description": "Interactive single-screen Android launcher designer, live 6x4 grid simulator, and exportable Kotlin Jetpack Compose project generator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
